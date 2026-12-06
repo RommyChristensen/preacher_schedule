@@ -1,0 +1,132 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <base target="_top">
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Preacher Schedule</title>
+  <?!= include('Styles'); ?>
+</head>
+<body>
+  <div class="loading" id="loading"><div class="spinner"></div></div>
+
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="brand">
+        <div class="brand-mark">P</div>
+        <div>
+          <h1>Preacher Schedule</h1>
+          <small>AOG Jakarta, Jawa Barat &amp; Banten</small>
+        </div>
+      </div>
+      <div class="segmented" id="yearSwitch"></div>
+      <button class="btn sm" id="refreshBtn" title="Reload from the sheet">Refresh</button>
+    </div>
+    <nav class="tabs" id="tabs">
+      <button class="tab active" data-view="preachers">Preachers</button>
+      <button class="tab" data-view="overview">Overview</button>
+      <button class="tab" data-view="add">Add schedule</button>
+      <button class="tab" data-view="churches">Churches &amp; services</button>
+      <button class="tab" data-view="conflicts">Conflicts <span class="count-pill" id="conflictCount">0</span></button>
+    </nav>
+  </header>
+
+  <main>
+    <div id="notices"></div>
+
+    <section class="view active" id="view-preachers">
+      <div class="split">
+        <div class="card list-panel">
+          <div class="list-head">
+            <input class="input" id="preacherSearch" placeholder="Search preacher…" autocomplete="off">
+            <div class="row small muted" style="margin-top:8px">
+              <label><input type="checkbox" id="allYears"> All years</label>
+              <span class="spacer"></span>
+              <span id="preacherTotal"></span>
+            </div>
+          </div>
+          <div class="plist" id="preacherList"></div>
+        </div>
+        <div id="preacherDetail"></div>
+      </div>
+    </section>
+
+    <section class="view" id="view-overview">
+      <div class="row" style="margin-bottom:14px">
+        <div>
+          <h2 id="overviewTitle">Overview</h2>
+          <div class="legend">
+            <span><span class="dot red"></span> Conflict</span>
+            <span><span class="dot amber"></span> Warning</span>
+            <span><i>Italic</i> = event / not a preacher</span>
+            <span id="overviewHint"></span>
+          </div>
+        </div>
+        <span class="spacer"></span>
+        <input class="input" id="gridFilter" placeholder="Highlight preacher…" style="max-width:240px">
+      </div>
+      <div class="card grid-wrap" id="gridWrap"></div>
+    </section>
+
+    <section class="view" id="view-add">
+      <div class="card pad" style="max-width:980px">
+        <h2>Add a schedule</h2>
+        <p class="muted" style="margin:0 0 18px">Pick a weekend and a church, then a preacher. Conflicts are checked against the sheet before saving.</p>
+        <div class="form-grid">
+          <div class="field"><label for="fYear">Year</label><select class="input" id="fYear"></select></div>
+          <div class="field"><label for="fWeek">Weekend</label><select class="input" id="fWeek"></select></div>
+          <div class="field"><label for="fChurch">Church</label><select class="input" id="fChurch"></select></div>
+          <div class="field">
+            <label for="fName">Preacher</label>
+            <input class="input" id="fName" list="preacherNames" placeholder="Type a name…" autocomplete="off">
+            <datalist id="preacherNames"></datalist>
+          </div>
+        </div>
+        <div class="preview" id="addPreview"></div>
+        <div class="row" style="margin-top:16px">
+          <span class="spacer"></span>
+          <button class="btn" id="clearBtn" title="Empty this cell">Clear cell</button>
+          <button class="btn danger" id="forceBtn" style="display:none">Save anyway</button>
+          <button class="btn primary" id="saveBtn">Save</button>
+        </div>
+      </div>
+    </section>
+
+    <section class="view" id="view-churches">
+      <div class="row" style="margin-bottom:16px">
+        <div>
+          <h2>Churches &amp; services</h2>
+          <div class="muted">Service days and times drive the conflict check. A church without times only gives warnings.</div>
+        </div>
+        <span class="spacer"></span>
+        <button class="btn primary" id="addChurchBtn">+ Add church</button>
+      </div>
+      <div class="church-grid" id="churchGrid"></div>
+    </section>
+
+    <section class="view" id="view-conflicts">
+      <div class="row" style="margin-bottom:14px">
+        <div>
+          <h2 id="conflictTitle">Conflicts</h2>
+          <div class="muted small" id="conflictRule"></div>
+        </div>
+        <span class="spacer"></span>
+        <div class="segmented" id="conflictFilter">
+          <button class="active" data-f="all">All</button>
+          <button data-f="red">Conflicts</button>
+          <button data-f="amber">Warnings</button>
+        </div>
+      </div>
+      <div class="card" id="conflictList"></div>
+      <div id="dataProblems" style="margin-top:18px"></div>
+    </section>
+  </main>
+
+  <div class="modal-back" id="modalBack">
+    <div class="card modal" role="dialog" aria-modal="true" id="modal"></div>
+  </div>
+  <div class="toast" id="toast"></div>
+
+  <?!= include('App.js'); ?>
+</body>
+</html>

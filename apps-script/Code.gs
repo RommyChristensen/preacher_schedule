@@ -1,0 +1,358 @@
+/**
+ * Code.gs — Apps Script entry points and sheet I/O.
+ * All parsing/conflict logic lives in Parser.gs.
+ *
+ * Helper tabs (created by setup()):
+ *   _CHURCHES  Church | Region | Day | Start | End     (one row per service)
+ *   _ALIASES   Variant | Canonical | Approved | Reason (only Approved = YES is applied)
+ *   _SETTINGS  Key | Value | Description
+ */
+
+var TAB_CHURCHES = '_CHURCHES';
+var TAB_ALIASES = '_ALIASES';
+var TAB_SETTINGS = '_SETTINGS';
+
+// ---------- web app / menu ----------
+
+function doGet() {
+  return HtmlService.createTemplateFromFile('Index')
+    .evaluate()
+    .setTitle('Preacher Schedule')
+    .addMetaTag('viewport', 'width=device-width, initial-scale=1');
+}
+
+function onOpen() {
+  SpreadsheetApp.getUi()
+    .createMenu('Preacher Schedule')
+    .addItem('Open app', 'openAppDialog')
+    .addSeparator()
+    .addItem('Set up helper tabs', 'setup')
+    .addItem('Refresh name suggestions', 'refreshAliasSuggestions')
+    .addToUi();
+}
+
+function openAppDialog() {
+  var html = HtmlService.createTemplateFromFile('Index').evaluate().setWidth(1280).setHeight(820);
+  SpreadsheetApp.getUi().showModalDialog(html, 'Preacher Schedule');
+}
+
+function include(name) {
+  return HtmlService.createHtmlOutputFromFile(name).getContent();
+}
+
+// ---------- spreadsheet access ----------
+
+function getSS_() {
+  var id = PropertiesService.getScriptProperties().getProperty('SPREADSHEET_ID');
+  if (id) return SpreadsheetApp.openById(id);
+  var ss = SpreadsheetApp.getActiveSpreadsheet();
+  if (!ss) throw new Error('No spreadsheet. Bind this script to the Google Sheet, or set script property SPREADSHEET_ID.');
+  return ss;
+}
+
+function readTab_(ss, name) {
+  var sh = ss.getSheetByName(name);
+  if (!sh || sh.getLastRow() === 0) return [];
+  var tz = ss.getSpreadsheetTimeZone();
+  return sh.getDataRange().getValues().map(function (row) {
+    return row.map(function (v) {
+      // Service times typed as times come back as Date objects.
+      return v instanceof Date ? Utilities.formatDate(v, tz, 'HH:mm') : v;
+    });
+  });
+}
+
+/**
+ * Read a year tab. Cells that Sheets auto-converted to dates (e.g. "02-03" -> 2 March)
+ * are turned back into "d-M" so the parser can rebuild the weekend.
+ */
+function readYearValues_(ss, sheet) {
+  var tz = ss.getSpreadsheetTimeZone();
+  return sheet.getDataRange().getValues().map(function (row) {
+    return row.map(function (v) {
+      if (v instanceof Date) return Utilities.formatDate(v, tz, 'd-M');
+      return v === null || v === undefined ? '' : v;
+    });
+  });
+}
+
+function loadSettings_(ss) {
+  return Parser.parseSettings(readTab_(ss, TAB_SETTINGS));
+}
+
+function collectInput_(ss, overrides) {
+  var settings = loadSettings_(ss);
+  var years = [];
+  settings.READ_YEARS.forEach(function (y) {
+    var sh = ss.getSheetByName(String(y));
+    if (!sh) return;
+    var values = readYearValues_(ss, sh);
+    if (overrides && overrides.year === y) {
+      while (values.length < overrides.row) values.push([]);
+      var r = values[overrides.row - 1];
+      while (r.length < overrides.col) r.push('');
+      r[overrides.col - 1] = overrides.value;
+    }
+    years.push({
+      year: y,
+      sheetName: sh.getName(),
+      gid: sh.getSheetId(),
+      writable: settings.WRITE_YEARS.indexOf(y) >= 0,
+      values: values
+    });
+  });
+  return {
+    years: years,
+    churchRows: readTab_(ss, TAB_CHURCHES),
+    aliasRows: readTab_(ss, TAB_ALIASES),
+    settingsRows: readTab_(ss, TAB_SETTINGS)
+  };
+}
+
+// ---------- API used by the web app ----------
+
+function getAppData() {
+  var ss = getSS_();
+  var model = Parser.buildModel(collectInput_(ss));
+  delete model.nameCounts;
+  model.sheetUrl = ss.getUrl();
+  model.setupDone = !!ss.getSheetByName(TAB_CHURCHES);
+  model.user = Session.getActiveUser().getEmail() || '';
+  return model;
+}
+
+/**
+ * Check what would happen if `name` were written into (year,row,col).
+ * Returns { current, conflicts } where conflicts only involve the new names.
+ */
+function previewAssignment(req) {
+  var ss = getSS_();
+  validateTarget_(ss, req);
+  var sh = ss.getSheetByName(String(req.year));
+  var current = cellText_(ss, sh, req.row, req.col);
+  return { current: current, conflicts: conflictsFor_(ss, req) };
+}
+
+/**
+ * Save a name into a cell.
+ * req: { year, row, col, name, expected, force }
+ *  - expected: the cell text the user saw; if the sheet changed since, nothing is written.
+ *  - force: write even when there are conflicts.
+ */
+function saveAssignment(req) {
+  var ss = getSS_();
+  validateTarget_(ss, req);
+  var lock = LockService.getDocumentLock() || LockService.getScriptLock();
+  if (!lock.tryLock(15000)) throw new Error('Someone else is saving right now. Please try again.');
+  try {
+    var sh = ss.getSheetByName(String(req.year));
+    var current = cellText_(ss, sh, req.row, req.col);
+    if (String(req.expected || '').trim() !== current.trim()) {
+      return { ok: false, changed: true, current: current };
+    }
+    var conflicts = conflictsFor_(ss, req);
+    if (conflicts.length && !req.force) {
+      return { ok: false, conflicts: conflicts, current: current };
+    }
+    sh.getRange(req.row, req.col).setValue(String(req.name || '').trim());
+    SpreadsheetApp.flush();
+    return { ok: true, conflicts: conflicts };
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+function conflictsFor_(ss, req) {
+  var name = String(req.name || '').trim();
+  if (!name) return [];
+  var model = Parser.buildModel(collectInput_(ss, { year: req.year, row: req.row, col: req.col, value: name }));
+  var settings = model.settings;
+  var cls = Parser.classifyCell(name, settings);
+  if (!cls || cls.type !== 'person') return [];
+  var aliasMap = Parser.parseAliases(readTab_(ss, TAB_ALIASES));
+  var wanted = cls.names.map(function (n) { return aliasMap[n] || n; });
+  return model.conflicts.filter(function (c) {
+    return c.year === req.year && c.row === req.row && c.cols.indexOf(req.col) >= 0 && wanted.indexOf(c.name) >= 0;
+  });
+}
+
+function cellText_(ss, sh, row, col) {
+  var v = sh.getRange(row, col).getValue();
+  if (v instanceof Date) return Utilities.formatDate(v, ss.getSpreadsheetTimeZone(), 'd-M');
+  return String(v === null || v === undefined ? '' : v);
+}
+
+function validateTarget_(ss, req) {
+  req.year = Number(req.year);
+  req.row = Number(req.row);
+  req.col = Number(req.col);
+  var settings = loadSettings_(ss);
+  if (settings.WRITE_YEARS.indexOf(req.year) < 0) {
+    throw new Error('Year ' + req.year + ' is read-only. Writable years: ' + settings.WRITE_YEARS.join(', '));
+  }
+  var sh = ss.getSheetByName(String(req.year));
+  if (!sh) throw new Error('Tab "' + req.year + '" not found.');
+  var parsed = Parser.parseYear(readYearValues_(ss, sh), req.year);
+  if (!parsed.layout) throw new Error('Could not read the layout of tab ' + req.year + '.');
+  var isChurchCol = parsed.layout.churches.some(function (c) { return c.col + 1 === req.col; });
+  var isWeekRow = parsed.weeks.some(function (w) { return w.row === req.row; });
+  if (!isChurchCol || !isWeekRow) {
+    throw new Error('That cell is not a church/weekend cell in tab ' + req.year + '. Reload and try again.');
+  }
+}
+
+// ---------- churches & services ----------
+
+/**
+ * Create or update a church and its services.
+ * req: { name, originalName, region, services: [{day,start,end}], addColumnYears: [2026, ...] }
+ */
+function saveChurch(req) {
+  var ss = getSS_();
+  ensureHelperTabs_(ss);
+  var name = Parser.churchKey(req.name);
+  if (!name) throw new Error('Church name is required.');
+  var original = Parser.churchKey(req.originalName || req.name);
+  var settings = loadSettings_(ss);
+
+  var services = (req.services || []).map(function (s) {
+    var day = Parser.normalizeDay(s.day);
+    var start = Parser.parseTime(s.start);
+    var end = Parser.parseTime(s.end);
+    if (!day) throw new Error('Pick a day for every service.');
+    if (start === null) throw new Error('Start time must look like 17:00.');
+    if (String(s.end || '').trim() && (end === null || end <= start)) {
+      throw new Error('End time must be after start time (' + s.start + ').');
+    }
+    return [name, req.region || '', day, Parser.fmtTime(start), end === null ? '' : Parser.fmtTime(end)];
+  });
+
+  var lock = LockService.getDocumentLock() || LockService.getScriptLock();
+  if (!lock.tryLock(15000)) throw new Error('Someone else is saving right now. Please try again.');
+  try {
+    var sh = ss.getSheetByName(TAB_CHURCHES);
+    var data = readTab_(ss, TAB_CHURCHES); // times already as "HH:mm"
+    var header = data[0];
+    var keep = data.slice(1).filter(function (r) {
+      var k = Parser.churchKey(r[0]);
+      return k && k !== original && k !== name;
+    });
+    var rows = services.length ? services : [[name, req.region || '', '', '', '']];
+    var all = keep.concat(rows).sort(function (a, b) { return String(a[0]) < String(b[0]) ? -1 : 1; });
+    sh.getRange(2, 1, Math.max(sh.getLastRow() - 1, 1), header.length).clearContent();
+    sh.getRange(2, 1, all.length, 5).setValues(all.map(function (r) {
+      return [r[0], r[1], r[2], String(r[3] || ''), String(r[4] || '')];
+    }));
+    sh.getRange(2, 4, all.length, 2).setNumberFormat('@');
+
+    var added = [];
+    (req.addColumnYears || []).forEach(function (y) {
+      y = Number(y);
+      if (settings.WRITE_YEARS.indexOf(y) < 0) return;
+      if (addChurchColumn_(ss, y, name)) added.push(y);
+    });
+    return { ok: true, addedColumns: added };
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+/** Insert a new church column right after the last church column of a year tab. */
+function addChurchColumn_(ss, year, name) {
+  var sh = ss.getSheetByName(String(year));
+  if (!sh) return false;
+  var layout = Parser.detectLayout(readYearValues_(ss, sh));
+  if (!layout || !layout.churches.length) return false;
+  var exists = layout.churches.some(function (c) { return Parser.churchKey(c.name) === name; });
+  if (exists) return false;
+  var last = layout.churches[layout.churches.length - 1].col + 1;
+  sh.insertColumnAfter(last);
+  sh.getRange(layout.headerRow + 1, last + 1).setValue(name);
+  return true;
+}
+
+// ---------- setup ----------
+
+/** Create helper tabs if missing and seed them from the year tabs. Safe to run again. */
+function setup() {
+  var ss = getSS_();
+  var created = ensureHelperTabs_(ss);
+  var settings = loadSettings_(ss);
+
+  if (created.indexOf(TAB_CHURCHES) >= 0) {
+    var seen = {}, rows = [];
+    settings.READ_YEARS.slice().sort().reverse().forEach(function (y) {
+      var sh = ss.getSheetByName(String(y));
+      if (!sh) return;
+      var layout = Parser.detectLayout(readYearValues_(ss, sh));
+      if (!layout) return;
+      layout.churches.forEach(function (c) {
+        var k = Parser.churchKey(c.name);
+        if (seen[k]) {
+          if (!seen[k][1] && c.region) seen[k][1] = c.region;
+          return;
+        }
+        seen[k] = [k, c.region || '', '', '', ''];
+        rows.push(seen[k]);
+      });
+    });
+    if (rows.length) {
+      var shc = ss.getSheetByName(TAB_CHURCHES);
+      shc.getRange(2, 1, rows.length, 5).setValues(rows);
+      shc.getRange(2, 4, rows.length, 2).setNumberFormat('@');
+    }
+  }
+  if (created.indexOf(TAB_ALIASES) >= 0) refreshAliasSuggestions();
+
+  var msg = created.length
+    ? 'Created: ' + created.join(', ') + '. Next: fill in service days/times in _CHURCHES and approve names in _ALIASES.'
+    : 'Helper tabs already exist. Nothing overwritten.';
+  try { SpreadsheetApp.getUi().alert(msg); } catch (e) { Logger.log(msg); }
+  return msg;
+}
+
+/** Add new name-merge suggestions to _ALIASES (existing rows are kept). */
+function refreshAliasSuggestions() {
+  var ss = getSS_();
+  ensureHelperTabs_(ss);
+  var model = Parser.buildModel(collectInput_(ss));
+  var sh = ss.getSheetByName(TAB_ALIASES);
+  var existing = {};
+  sh.getDataRange().getValues().slice(1).forEach(function (r) {
+    existing[Parser.normalizeName(r[0])] = true;
+  });
+  var rows = Parser.suggestAliases(model.nameCounts)
+    .filter(function (s) { return !existing[s.variant]; })
+    .map(function (s) { return [s.variant, s.canonical, '', s.reason]; });
+  if (rows.length) sh.getRange(sh.getLastRow() + 1, 1, rows.length, 4).setValues(rows);
+  return rows.length;
+}
+
+function ensureHelperTabs_(ss) {
+  var created = [];
+  var defs = [
+    [TAB_CHURCHES, ['Church', 'Region', 'Day (SAT/SUN/FRI)', 'Start (HH:MM)', 'End (HH:MM)']],
+    [TAB_ALIASES, ['Variant', 'Canonical', 'Approved (YES)', 'Reason']],
+    [TAB_SETTINGS, ['Key', 'Value', 'Description']]
+  ];
+  defs.forEach(function (d) {
+    if (ss.getSheetByName(d[0])) return;
+    var sh = ss.insertSheet(d[0], ss.getNumSheets());
+    sh.getRange(1, 1, 1, d[1].length).setValues([d[1]]).setFontWeight('bold').setBackground('#EADBC8');
+    sh.setFrozenRows(1);
+    created.push(d[0]);
+  });
+  if (created.indexOf(TAB_SETTINGS) >= 0) {
+    var s = Parser.DEFAULT_SETTINGS;
+    ss.getSheetByName(TAB_SETTINGS).getRange(2, 1, 7, 3).setValues([
+      ['EVENT_KEYWORDS', s.EVENT_KEYWORDS.join(', '), 'Cells containing these words are events, not preachers'],
+      ['NO_CONFLICT_KEYWORDS', s.NO_CONFLICT_KEYWORDS.join(', '), 'Preacher cells with these words are never conflicts'],
+      ['JOINT_SERVICE_MIN_CHURCHES', s.JOINT_SERVICE_MIN_CHURCHES, 'Same name in this many churches one weekend = joint service'],
+      ['TRAVEL_BUFFER_MIN', s.TRAVEL_BUFFER_MIN, 'Minutes needed between services at different churches'],
+      ['DEFAULT_SERVICE_MIN', s.DEFAULT_SERVICE_MIN, 'Service length used when End is empty'],
+      ['READ_YEARS', s.READ_YEARS.join(', '), 'Year tabs the app reads'],
+      ['WRITE_YEARS', s.WRITE_YEARS.join(', '), 'Year tabs the app may write to']
+    ]);
+  }
+  return created;
+}

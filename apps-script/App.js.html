@@ -1,0 +1,652 @@
+<script>
+(function () {
+  'use strict';
+
+  var MONTHS = ['Januari', 'Februari', 'Maret', 'April', 'Mei', 'Juni', 'Juli', 'Agustus', 'September', 'Oktober', 'November', 'Desember'];
+  var MON = ['Jan', 'Feb', 'Mar', 'Apr', 'Mei', 'Jun', 'Jul', 'Agu', 'Sep', 'Okt', 'Nov', 'Des'];
+  var DAYS = { FRI: 'Jumat', SAT: 'Sabtu', SUN: 'Minggu' };
+
+  var state = {
+    model: null,
+    year: null,
+    view: 'preachers',
+    preacher: null,
+    conflictFilter: 'all',
+    preview: null,      // last preview result for the add form
+    previewSeq: 0
+  };
+
+  // ---------- utils ----------
+  function $(id) { return document.getElementById(id); }
+  function esc(s) {
+    return String(s === null || s === undefined ? '' : s)
+      .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+  }
+  function initials(name) {
+    var parts = String(name).replace(/^(PDT|PDP|PDM|PS)\.\s*/, '').split(' ').filter(Boolean);
+    return ((parts[0] || '')[0] || '') + ((parts[1] || '')[0] || '');
+  }
+  function todayIso() {
+    var d = new Date();
+    return d.getFullYear() + '-' + ('0' + (d.getMonth() + 1)).slice(-2) + '-' + ('0' + d.getDate()).slice(-2);
+  }
+  function colLetter(n) {
+    var s = '';
+    while (n > 0) { var m = (n - 1) % 26; s = String.fromCharCode(65 + m) + s; n = Math.floor((n - 1) / 26); }
+    return s;
+  }
+  function api(fn) {
+    var args = Array.prototype.slice.call(arguments, 1);
+    return new Promise(function (resolve, reject) {
+      var runner = google.script.run.withSuccessHandler(resolve).withFailureHandler(reject);
+      runner[fn].apply(runner, args);
+    });
+  }
+  var toastTimer;
+  function toast(msg, isError) {
+    var t = $('toast');
+    t.textContent = msg;
+    t.className = 'toast show' + (isError ? ' error' : '');
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(function () { t.className = 'toast'; }, isError ? 5000 : 2600);
+  }
+  function errMsg(e) { return (e && e.message) || String(e); }
+  function debounce(fn, ms) {
+    var t;
+    return function () { var a = arguments; clearTimeout(t); t = setTimeout(function () { fn.apply(null, a); }, ms); };
+  }
+
+  function yearData(y) {
+    return (state.model.years || []).filter(function (x) { return x.year === y; })[0] || null;
+  }
+  function writableYears() {
+    return state.model.years.filter(function (y) { return y.writable; });
+  }
+  function churchInfo(name) {
+    return (state.model.churches || []).filter(function (c) { return c.name === String(name).toUpperCase().trim(); })[0] || null;
+  }
+  function flagOf(year, row, col) {
+    return state.model.cellFlags[year + '|' + row + '|' + col] || '';
+  }
+  function serviceChips(churchName) {
+    var c = churchInfo(churchName);
+    if (!c || !c.services.length) return '<span class="chip">no service times</span>';
+    return c.services.map(function (s) {
+      return '<span class="chip">' + esc(DAYS[s.day] || s.day) + ' ' + esc(s.start) + (s.end ? '–' + esc(s.end) : '') + '</span>';
+    }).join('');
+  }
+  function sheetLink(year, row, col) {
+    var y = yearData(year);
+    if (!y || !state.model.sheetUrl) return '#';
+    return state.model.sheetUrl.replace(/\/edit.*$/, '') + '/edit#gid=' + y.gid + '&range=' + colLetter(col) + row;
+  }
+
+  // ---------- data loading ----------
+  function load(keepView) {
+    $('loading').style.display = 'grid';
+    return api('getAppData').then(function (model) {
+      state.model = model;
+      if (!state.year || !yearData(state.year)) {
+        var cy = new Date().getFullYear();
+        state.year = yearData(cy) ? cy : (model.years.length ? model.years[model.years.length - 1].year : null);
+      }
+      renderAll();
+      if (!keepView) show(state.view);
+    }).catch(function (e) {
+      $('notices').innerHTML = '<div class="notice"><b>Could not load the schedule.</b> ' + esc(errMsg(e)) + '</div>';
+    }).then(function () {
+      $('loading').style.display = 'none';
+    });
+  }
+
+  function renderAll() {
+    renderYearSwitch();
+    renderNotices();
+    renderPreacherList();
+    renderPreacherDetail();
+    renderOverview();
+    renderAddForm(true);
+    renderChurches();
+    renderConflicts();
+  }
+
+  function renderNotices() {
+    var m = state.model, html = '';
+    if (!m.years.length) {
+      html += '<div class="notice"><b>No year tabs found.</b> Expected tabs named like "2026". Check READ_YEARS in _SETTINGS.</div>';
+    }
+    if (!m.setupDone) {
+      html += '<div class="notice"><b>Setup not done yet.</b> In the sheet, run <i>Preacher Schedule → Set up helper tabs</i>, then fill in service times in <b>_CHURCHES</b>. Until then every double booking is only a warning.</div>';
+    }
+    $('notices').innerHTML = html;
+  }
+
+  function renderYearSwitch() {
+    $('yearSwitch').innerHTML = state.model.years.map(function (y) {
+      return '<button data-year="' + y.year + '" class="' + (y.year === state.year ? 'active' : '') + '">' +
+        y.year + (y.writable ? '' : '<span class="lock" title="Read-only">🔒</span>') + '</button>';
+    }).join('');
+  }
+
+  // ---------- navigation ----------
+  function show(view) {
+    state.view = view;
+    document.querySelectorAll('.tab').forEach(function (t) { t.classList.toggle('active', t.dataset.view === view); });
+    document.querySelectorAll('.view').forEach(function (v) { v.classList.toggle('active', v.id === 'view-' + view); });
+    window.scrollTo(0, 0);
+  }
+
+  // ---------- preachers ----------
+  function preacherEntries(p) {
+    if ($('allYears').checked) return p.entries;
+    return p.entries.filter(function (e) { return e.year === state.year; });
+  }
+  function preacherConflicts(name) {
+    var all = $('allYears').checked;
+    return state.model.conflicts.filter(function (c) { return c.name === name && (all || c.year === state.year); });
+  }
+
+  function renderPreacherList() {
+    var q = $('preacherSearch').value.trim().toUpperCase();
+    var items = state.model.preachers.map(function (p) {
+      return { p: p, n: preacherEntries(p).length };
+    }).filter(function (x) {
+      return x.n > 0 && (!q || x.p.name.indexOf(q) >= 0);
+    });
+    $('preacherTotal').textContent = items.length + ' preachers';
+    if (!items.length) {
+      $('preacherList').innerHTML = '<div class="empty small">No preachers match.</div>';
+      return;
+    }
+    var flagged = {};
+    state.model.conflicts.forEach(function (c) {
+      if ($('allYears').checked || c.year === state.year) {
+        if (flagged[c.name] !== 'red') flagged[c.name] = c.level;
+      }
+    });
+    $('preacherList').innerHTML = items.map(function (x) {
+      var f = flagged[x.p.name];
+      return '<button class="pitem' + (state.preacher === x.p.name ? ' active' : '') + '" data-name="' + esc(x.p.name) + '">' +
+        '<span class="avatar">' + esc(initials(x.p.name)) + '</span>' +
+        '<span class="pname">' + esc(x.p.name) + '</span>' +
+        (f ? '<span class="dot ' + f + '" title="Has ' + (f === 'red' ? 'conflicts' : 'warnings') + '"></span>' : '') +
+        '<span class="pcount">' + x.n + '</span></button>';
+    }).join('');
+  }
+
+  function renderPreacherDetail() {
+    var box = $('preacherDetail');
+    var p = state.model.preachers.filter(function (x) { return x.name === state.preacher; })[0];
+    if (!p) {
+      box.innerHTML = '<div class="card empty">Select a preacher to see their schedule.<br><span class="small">Tip: use the search box, or tick <b>All years</b> to see history.</span></div>';
+      return;
+    }
+    var entries = preacherEntries(p);
+    var today = todayIso();
+    var churches = {};
+    entries.forEach(function (e) { churches[e.church] = (churches[e.church] || 0) + 1; });
+    var upcoming = entries.filter(function (e) { return e.iso >= today; });
+    var cfl = preacherConflicts(p.name);
+    var reds = cfl.filter(function (c) { return c.level === 'red'; }).length;
+    var topChurch = Object.keys(churches).sort(function (a, b) { return churches[b] - churches[a]; })[0] || '—';
+
+    var html = '<div class="card">' +
+      '<div class="detail-head"><span class="avatar">' + esc(initials(p.name)) + '</span><div><h2>' + esc(p.name) + '</h2>' +
+      '<div class="muted small">' + ($('allYears').checked ? 'All years' : state.year) + ' · most often at ' + esc(topChurch) + '</div></div>' +
+      '<span class="spacer"></span>' +
+      (yearData(state.year) && yearData(state.year).writable
+        ? '<button class="btn sm" data-action="add-for" data-name="' + esc(p.name) + '">+ Schedule</button>' : '') +
+      '</div>' +
+      '<div class="stats">' +
+      '<div class="stat"><b>' + entries.length + '</b><span>Weekends</span></div>' +
+      '<div class="stat"><b>' + Object.keys(churches).length + '</b><span>Churches</span></div>' +
+      '<div class="stat"><b>' + upcoming.length + '</b><span>Upcoming</span></div>' +
+      '<div class="stat"><b style="color:' + (reds ? 'var(--red)' : cfl.length ? '#9a7420' : 'inherit') + '">' + cfl.length + '</b><span>Conflicts / warnings</span></div>' +
+      '</div></div>';
+
+    if (!entries.length) {
+      box.innerHTML = html + '<div class="card empty" style="margin-top:20px">No schedule in ' + state.year + '.</div>';
+      return;
+    }
+
+    var groups = {};
+    entries.forEach(function (e) {
+      var key = e.iso.slice(0, 7);
+      (groups[key] = groups[key] || []).push(e);
+    });
+    Object.keys(groups).sort().forEach(function (key) {
+      var y = +key.slice(0, 4), m = +key.slice(5, 7) - 1;
+      html += '<div class="month-group"><h3>' + MONTHS[m] + ' ' + y + '</h3><div class="card">';
+      groups[key].forEach(function (e) {
+        var d = new Date(e.iso + 'T00:00:00');
+        var flag = flagOf(e.year, e.row, e.col);
+        var reasons = cfl.filter(function (c) { return c.year === e.year && c.row === e.row && c.cols.indexOf(e.col) >= 0; });
+        html += '<div class="entry' + (e.iso < today ? ' past' : '') + '">' +
+          '<div class="datebox"><b>' + d.getDate() + '–' + new Date(d.getTime() + 864e5).getDate() + '</b><span>' + MON[d.getMonth()] + '</span></div>' +
+          '<div style="min-width:0"><div class="entry-title">' + esc(e.church) + '</div>' +
+          '<div class="entry-sub">' + serviceChips(e.church) +
+          (e.noConflict ? '<span class="chip solid">streaming / joint</span>' : '') +
+          (e.raw.toUpperCase() !== p.name ? '<span class="chip" title="Exact text in the sheet">“' + esc(e.raw) + '”</span>' : '') + '</div>' +
+          (e.note || e.theme ? '<div class="entry-theme" title="' + esc(e.theme) + '">' + esc(e.note || e.theme) + '</div>' : '') +
+          reasons.map(function (r) { return '<div class="entry-reason" style="color:' + (r.level === 'red' ? 'var(--red)' : '#9a7420') + '">' + esc(r.reason) + '</div>'; }).join('') +
+          '</div>' +
+          '<div class="row">' + (flag ? '<span class="badge ' + flag + '">' + (flag === 'red' ? 'Conflict' : 'Check') + '</span>' : '') +
+          '<a class="btn sm ghost" target="_blank" href="' + esc(sheetLink(e.year, e.row, e.col)) + '">Sheet ↗</a></div>' +
+          '</div>';
+      });
+      html += '</div></div>';
+    });
+    box.innerHTML = html;
+  }
+
+  // ---------- overview ----------
+  function renderOverview() {
+    var y = yearData(state.year);
+    var wrap = $('gridWrap');
+    $('overviewTitle').textContent = 'Overview ' + (state.year || '');
+    $('overviewHint').textContent = y && y.writable ? 'Click a cell to edit' : 'Read-only year';
+    if (!y) { wrap.innerHTML = '<div class="empty">No data.</div>'; return; }
+    var filter = $('gridFilter').value.trim().toUpperCase();
+    var html = '<table class="grid"><thead><tr><th class="sticky-col">Weekend</th>';
+    y.churches.forEach(function (c) {
+      html += '<th><span class="region">' + esc(c.region || '') + '</span>' + esc(c.name) + '</th>';
+    });
+    html += '</tr></thead><tbody>';
+    var lastMonth = -1;
+    y.weeks.forEach(function (w) {
+      var first = w.month !== lastMonth;
+      lastMonth = w.month;
+      html += '<tr class="' + (first ? 'month-start' : '') + '"><td class="sticky-col wk">' + esc(w.pretty) +
+        '<small>' + (first ? esc(MONTHS[w.month]) : '') + (w.note ? (first ? ' · ' : '') + esc(w.note) : '') + '</small></td>';
+      y.churches.forEach(function (c) {
+        var cell = w.cells[c.col];
+        var cls = ['cell'];
+        if (y.writable) cls.push('editable');
+        var flag = flagOf(y.year, w.row, c.col);
+        if (flag) cls.push(flag);
+        if (cell && cell.type === 'event') cls.push('event');
+        if (cell && cell.joint) cls.push('joint');
+        var style = '';
+        if (filter && cell && cell.names.some(function (n) { return n.indexOf(filter) >= 0; })) {
+          style = ' style="outline:2px solid var(--brown);outline-offset:-2px;font-weight:600"';
+        }
+        html += '<td class="' + cls.join(' ') + '" data-row="' + w.row + '" data-col="' + c.col + '" id="cell-' + w.row + '-' + c.col + '"' + style + ' title="' + esc(cell ? cell.raw : '') + '">' +
+          esc(cell ? cell.raw : '') + '</td>';
+      });
+      html += '</tr>';
+    });
+    html += '</tbody></table>';
+    wrap.innerHTML = html;
+  }
+
+  function flashCell(row, col) {
+    var el = document.getElementById('cell-' + row + '-' + col);
+    if (!el) return;
+    el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'smooth' });
+    el.classList.remove('flash');
+    void el.offsetWidth;
+    el.classList.add('flash');
+  }
+
+  // ---------- add schedule ----------
+  function renderAddForm(keepSelection) {
+    var wy = writableYears();
+    var fy = $('fYear'), prevYear = +fy.value;
+    fy.innerHTML = wy.map(function (y) { return '<option value="' + y.year + '">' + y.year + '</option>'; }).join('');
+    if (!wy.length) {
+      $('addPreview').innerHTML = '<span class="muted">No writable years configured (WRITE_YEARS in _SETTINGS).</span>';
+      return;
+    }
+    if (keepSelection && prevYear && yearData(prevYear) && yearData(prevYear).writable) fy.value = prevYear;
+    else if (yearData(state.year) && yearData(state.year).writable) fy.value = state.year;
+    fillWeekAndChurch(keepSelection);
+    $('preacherNames').innerHTML = state.model.preachers.map(function (p) {
+      return '<option value="' + esc(p.name) + '">';
+    }).join('');
+    refreshPreview();
+  }
+
+  function fillWeekAndChurch(keepSelection) {
+    var y = yearData(+$('fYear').value);
+    if (!y) return;
+    var fw = $('fWeek'), fc = $('fChurch');
+    var prevW = fw.value, prevC = fc.value;
+    var today = todayIso();
+    var firstUpcoming = (y.weeks.filter(function (w) { return w.iso >= today; })[0] || y.weeks[0] || {}).row;
+    fw.innerHTML = y.weeks.map(function (w) {
+      return '<option value="' + w.row + '">' + esc(w.pretty) + ' ' + y.year + (w.note ? ' — ' + esc(w.note) : '') + '</option>';
+    }).join('');
+    fc.innerHTML = y.churches.map(function (c) {
+      return '<option value="' + c.col + '">' + esc(c.name) + (c.region ? ' · ' + esc(c.region) : '') + '</option>';
+    }).join('');
+    if (keepSelection && prevW && fw.querySelector('option[value="' + prevW + '"]')) fw.value = prevW;
+    else if (firstUpcoming) fw.value = firstUpcoming;
+    if (keepSelection && prevC && fc.querySelector('option[value="' + prevC + '"]')) fc.value = prevC;
+  }
+
+  function currentReq() {
+    return { year: +$('fYear').value, row: +$('fWeek').value, col: +$('fChurch').value, name: $('fName').value.trim() };
+  }
+
+  function localCell(req) {
+    var y = yearData(req.year);
+    if (!y) return null;
+    var w = y.weeks.filter(function (x) { return x.row === req.row; })[0];
+    return w ? (w.cells[req.col] || null) : null;
+  }
+
+  function renderPreviewBox(req, result, pending) {
+    var y = yearData(req.year);
+    var church = y ? (y.churches.filter(function (c) { return c.col === req.col; })[0] || {}).name : '';
+    var w = y ? y.weeks.filter(function (x) { return x.row === req.row; })[0] : null;
+    var current = result ? result.current : (localCell(req) ? localCell(req).raw : '');
+    var html = '<div class="line"><span class="muted" style="width:120px">Cell</span><span><b>' + esc(church || '') + '</b> · ' + esc(w ? w.pretty + ' ' + req.year : '') +
+      ' <a class="small" target="_blank" href="' + esc(sheetLink(req.year, req.row, req.col)) + '">' + colLetter(req.col) + req.row + ' ↗</a></span></div>' +
+      '<div class="line"><span class="muted" style="width:120px">Services</span><span class="svc-list">' + serviceChips(church) + '</span></div>' +
+      '<div class="line"><span class="muted" style="width:120px">Currently</span><span>' + (current ? '<b>' + esc(current) + '</b>' + (req.name && current.trim().toUpperCase() !== req.name.toUpperCase() ? ' <span class="badge amber">will be replaced</span>' : '') : '<span class="muted">empty</span>') + '</span></div>';
+    if (pending) {
+      html += '<div class="line muted small">Checking conflicts…</div>';
+    } else if (result && req.name) {
+      if (!result.conflicts.length) {
+        html += '<div class="conflict-box" style="background:#EAF0E4;color:#4f6640">No conflicts for <b>' + esc(req.name) + '</b> on this weekend.</div>';
+      } else {
+        result.conflicts.forEach(function (c) {
+          html += '<div class="conflict-box ' + c.level + '"><b>' + (c.level === 'red' ? 'Conflict' : 'Check') + ' — ' + esc(c.name) + '</b><br>' + esc(c.reason) + '</div>';
+        });
+      }
+    }
+    $('addPreview').innerHTML = html;
+  }
+
+  var refreshPreview = debounce(function () {
+    var req = currentReq();
+    if (!req.year || !req.row || !req.col) return;
+    $('forceBtn').style.display = 'none';
+    var seq = ++state.previewSeq;
+    state.preview = null;
+    renderPreviewBox(req, null, !!req.name);
+    api('previewAssignment', req).then(function (res) {
+      if (seq !== state.previewSeq) return;
+      state.preview = { req: req, res: res };
+      renderPreviewBox(req, res, false);
+    }).catch(function (e) {
+      if (seq !== state.previewSeq) return;
+      $('addPreview').innerHTML += '<div class="conflict-box red">' + esc(errMsg(e)) + '</div>';
+    });
+  }, 350);
+
+  function doSave(force, clear) {
+    var req = currentReq();
+    if (clear) req.name = '';
+    else if (!req.name) { toast('Type a preacher name first.', true); return; }
+    var expected = state.preview && state.preview.req.row === req.row && state.preview.req.col === req.col && state.preview.req.year === req.year
+      ? state.preview.res.current
+      : (localCell(req) ? localCell(req).raw : '');
+    req.expected = expected;
+    req.force = !!force;
+    if (clear && !expected) { toast('Cell is already empty.'); return; }
+    if (clear && !confirm('Remove "' + expected + '" from this cell?')) return;
+    $('saveBtn').disabled = $('forceBtn').disabled = $('clearBtn').disabled = true;
+    api('saveAssignment', req).then(function (res) {
+      if (res.ok) {
+        toast(clear ? 'Cell cleared.' : 'Saved ' + req.name + '.');
+        $('forceBtn').style.display = 'none';
+        var keep = { year: req.year, row: req.row, col: req.col };
+        return load(true).then(function () {
+          $('fYear').value = keep.year; fillWeekAndChurch(false);
+          $('fWeek').value = keep.row; $('fChurch').value = keep.col;
+          if (clear) $('fName').value = '';
+          refreshPreview();
+        });
+      }
+      if (res.changed) {
+        toast('Someone changed this cell to "' + (res.current || 'empty') + '". Check it and save again.', true);
+        refreshPreview();
+        return;
+      }
+      if (res.conflicts && res.conflicts.length) {
+        state.preview = { req: req, res: { current: res.current, conflicts: res.conflicts } };
+        renderPreviewBox(req, state.preview.res, false);
+        $('forceBtn').style.display = '';
+        toast('Conflict found. Review it, then use "Save anyway" if intended.', true);
+      }
+    }).catch(function (e) {
+      toast(errMsg(e), true);
+    }).then(function () {
+      $('saveBtn').disabled = $('forceBtn').disabled = $('clearBtn').disabled = false;
+    });
+  }
+
+  function goAdd(year, row, col, name) {
+    $('fYear').value = year;
+    fillWeekAndChurch(false);
+    if (row) $('fWeek').value = row;
+    if (col) $('fChurch').value = col;
+    if (name !== undefined) $('fName').value = name;
+    show('add');
+    refreshPreview();
+    $('fName').focus();
+  }
+
+  // ---------- churches ----------
+  function allChurches() {
+    var map = {};
+    (state.model.churches || []).forEach(function (c) {
+      map[c.name] = { name: c.name, region: c.region, services: c.services, years: [] };
+    });
+    state.model.years.forEach(function (y) {
+      y.churches.forEach(function (c) {
+        var k = c.name.toUpperCase().trim();
+        var m = map[k] || (map[k] = { name: k, region: c.region, services: [], years: [] });
+        if (!m.region && c.region) m.region = c.region;
+        m.years.push(y.year);
+      });
+    });
+    return Object.keys(map).sort().map(function (k) { return map[k]; });
+  }
+
+  function renderChurches() {
+    var list = allChurches();
+    var byRegion = {};
+    list.forEach(function (c) { (byRegion[c.region || 'Other'] = byRegion[c.region || 'Other'] || []).push(c); });
+    var html = '';
+    Object.keys(byRegion).sort().forEach(function (r) {
+      html += '<h3 style="grid-column:1/-1;margin-top:8px">' + esc(r) + '</h3>';
+      byRegion[r].forEach(function (c) {
+        var missing = writableYears().filter(function (y) { return c.years.indexOf(y.year) < 0; }).map(function (y) { return y.year; });
+        html += '<div class="card church"><div class="row"><span class="church-name">' + esc(c.name) + '</span><span class="spacer"></span>' +
+          '<button class="btn sm" data-action="edit-church" data-name="' + esc(c.name) + '">Edit</button></div>' +
+          '<div class="svc-list">' + (c.services.length ? c.services.map(function (s) {
+            return '<span class="chip solid">' + esc(DAYS[s.day] || s.day) + ' ' + esc(s.start) + '–' + esc(s.end) + '</span>';
+          }).join('') : '<span class="badge amber">No service times yet</span>') + '</div>' +
+          '<div class="small muted">In tabs: ' + (c.years.length ? c.years.join(', ') : 'none') +
+          (missing.length ? ' · <span style="color:#9a7420">no column in ' + missing.join(', ') + '</span>' : '') + '</div></div>';
+      });
+    });
+    $('churchGrid').innerHTML = html || '<div class="card empty">No churches found.</div>';
+  }
+
+  function svcRowHtml(s) {
+    s = s || { day: 'SUN', start: '', end: '' };
+    return '<div class="svc-row">' +
+      '<select class="input" data-k="day">' + ['FRI', 'SAT', 'SUN'].map(function (d) {
+        return '<option value="' + d + '"' + (s.day === d ? ' selected' : '') + '>' + DAYS[d] + '</option>';
+      }).join('') + '</select>' +
+      '<input class="input" type="time" data-k="start" value="' + esc(s.start) + '">' +
+      '<input class="input" type="time" data-k="end" value="' + esc(s.end) + '">' +
+      '<button class="btn sm ghost" data-action="del-svc" title="Remove">✕</button></div>';
+  }
+
+  function openChurchModal(name) {
+    var isNew = !name;
+    var c = isNew ? { name: '', region: '', services: [], years: [] } : allChurches().filter(function (x) { return x.name === name; })[0];
+    var regions = {};
+    allChurches().forEach(function (x) { if (x.region) regions[x.region] = 1; });
+    var addable = writableYears().filter(function (y) { return c.years.indexOf(y.year) < 0; });
+    var html = '<div class="modal-head"><h2>' + (isNew ? 'Add church' : esc(c.name)) + '</h2>' +
+      '<div class="muted small">' + (isNew ? 'Add a local church and its weekly services.' : 'Edit region and services.') + '</div></div>' +
+      '<div class="modal-body">' +
+      (isNew ? '<div class="field"><label>Church name</label><input class="input" id="mName" placeholder="e.g. BINTARO"></div>' : '') +
+      '<div class="field"><label>Region</label><input class="input" id="mRegion" list="regionList" value="' + esc(c.region) + '" placeholder="e.g. JAKARTA">' +
+      '<datalist id="regionList">' + Object.keys(regions).map(function (r) { return '<option value="' + esc(r) + '">'; }).join('') + '</datalist></div>' +
+      '<div class="field"><label>Services (day · start · end)</label><div id="mSvcs">' +
+      (c.services.length ? c.services.map(svcRowHtml).join('') : svcRowHtml()) + '</div>' +
+      '<div><button class="btn sm" data-action="add-svc">+ Add service</button></div>' +
+      '<div class="small muted">End is optional (default ' + state.model.settings.DEFAULT_SERVICE_MIN + ' min). Travel buffer between churches: ' + state.model.settings.TRAVEL_BUFFER_MIN + ' min.</div></div>' +
+      (addable.length ? '<div class="field"><label>Add a column in the year tab</label>' +
+        addable.map(function (y) { return '<label class="small"><input type="checkbox" class="mAddCol" value="' + y.year + '"> Add a column for this church in tab ' + y.year + '</label>'; }).join('') +
+        '<div class="small muted">Off by default. A new column is inserted after the last church column; check formulas that point at columns to the right.</div></div>' : '') +
+      '</div>' +
+      '<div class="modal-foot"><button class="btn" data-action="close-modal">Cancel</button><button class="btn primary" data-action="save-church" data-name="' + esc(c.name) + '">Save</button></div>';
+    $('modal').innerHTML = html;
+    $('modalBack').classList.add('open');
+  }
+
+  function closeModal() { $('modalBack').classList.remove('open'); }
+
+  function saveChurchFromModal(origName) {
+    var name = origName || ($('mName') ? $('mName').value.trim() : '');
+    if (!name) { toast('Church name is required.', true); return; }
+    var services = Array.prototype.map.call(document.querySelectorAll('#mSvcs .svc-row'), function (r) {
+      return {
+        day: r.querySelector('[data-k=day]').value,
+        start: r.querySelector('[data-k=start]').value,
+        end: r.querySelector('[data-k=end]').value
+      };
+    }).filter(function (s) { return s.start; });
+    var addYears = Array.prototype.filter.call(document.querySelectorAll('.mAddCol'), function (x) { return x.checked; })
+      .map(function (x) { return +x.value; });
+    if (addYears.length && !confirm('Insert a new column into tab ' + addYears.join(' and ') + '? This changes the sheet layout.')) return;
+    var btn = document.querySelector('[data-action=save-church]');
+    btn.disabled = true;
+    api('saveChurch', { name: name, originalName: origName || name, region: $('mRegion').value.trim(), services: services, addColumnYears: addYears })
+      .then(function (res) {
+        closeModal();
+        toast('Saved ' + name.toUpperCase() + (res.addedColumns && res.addedColumns.length ? ' · column added to ' + res.addedColumns.join(', ') : '') + '.');
+        return load(true);
+      })
+      .catch(function (e) { toast(errMsg(e), true); btn.disabled = false; });
+  }
+
+  // ---------- conflicts ----------
+  function renderConflicts() {
+    var m = state.model;
+    var yearList = m.conflicts.filter(function (c) { return c.year === state.year; });
+    var reds = yearList.filter(function (c) { return c.level === 'red'; }).length;
+    var pill = $('conflictCount');
+    pill.textContent = yearList.length;
+    pill.className = 'count-pill' + (reds ? ' red' : '');
+    $('conflictTitle').textContent = 'Conflicts ' + state.year + ' · ' + reds + ' conflict' + (reds === 1 ? '' : 's') + ', ' + (yearList.length - reds) + ' warning' + (yearList.length - reds === 1 ? '' : 's');
+    $('conflictRule').textContent = 'Conflict = same preacher, same day, services overlap or are less than ' + m.settings.TRAVEL_BUFFER_MIN +
+      ' min apart. Warning = same weekend but service times missing, or mentioned in the outside-AOG note.';
+    var list = yearList.filter(function (c) { return state.conflictFilter === 'all' || c.level === state.conflictFilter; });
+    var y = yearData(state.year);
+    $('conflictList').innerHTML = list.length ? list.map(function (c) {
+      return '<div class="conflict-item">' +
+        '<div><b>' + esc(c.pretty) + '</b><div class="small muted">' + c.year + '</div></div>' +
+        '<div><div class="row" style="gap:8px"><span class="badge ' + c.level + '">' + (c.level === 'red' ? 'Conflict' : 'Warning') + '</span>' +
+        '<a href="#" data-action="open-preacher" data-name="' + esc(c.name) + '"><b>' + esc(c.name) + '</b></a></div>' +
+        '<div class="entry-sub">' + c.churches.map(function (ch) { return '<span class="chip">' + esc(ch) + '</span>'; }).join('') + '</div>' +
+        '<div class="small" style="margin-top:6px">' + esc(c.reason) + '</div></div>' +
+        '<div class="row">' +
+        '<button class="btn sm" data-action="show-cell" data-row="' + c.row + '" data-col="' + c.cols[0] + '">Show</button>' +
+        (y && y.writable ? '<button class="btn sm" data-action="edit-cell" data-row="' + c.row + '" data-col="' + c.cols[c.cols.length - 1] + '">Change</button>' : '') +
+        '</div></div>';
+    }).join('') : '<div class="empty">Nothing to show for ' + state.year + '.</div>';
+
+    var probs = y ? y.problems : [];
+    $('dataProblems').innerHTML = probs.length
+      ? '<div class="card pad"><h3>Data issues in tab ' + state.year + '</h3><ul class="small">' + probs.map(function (p) { return '<li>' + esc(p) + '</li>'; }).join('') + '</ul></div>'
+      : '';
+  }
+
+  // ---------- events ----------
+  function bind() {
+    $('tabs').addEventListener('click', function (e) {
+      var t = e.target.closest('.tab');
+      if (t) show(t.dataset.view);
+    });
+    $('yearSwitch').addEventListener('click', function (e) {
+      var b = e.target.closest('button[data-year]');
+      if (!b) return;
+      state.year = +b.dataset.year;
+      renderYearSwitch();
+      renderPreacherList();
+      renderPreacherDetail();
+      renderOverview();
+      renderConflicts();
+      var y = yearData(state.year);
+      if (y && y.writable) { $('fYear').value = state.year; fillWeekAndChurch(false); refreshPreview(); }
+    });
+    $('refreshBtn').addEventListener('click', function () { load(true); });
+
+    $('preacherSearch').addEventListener('input', renderPreacherList);
+    $('allYears').addEventListener('change', function () { renderPreacherList(); renderPreacherDetail(); });
+    $('preacherList').addEventListener('click', function (e) {
+      var b = e.target.closest('.pitem');
+      if (!b) return;
+      state.preacher = b.dataset.name;
+      renderPreacherList();
+      renderPreacherDetail();
+      if (window.innerWidth < 900) $('preacherDetail').scrollIntoView({ behavior: 'smooth' });
+    });
+
+    $('gridFilter').addEventListener('input', debounce(renderOverview, 200));
+    $('gridWrap').addEventListener('click', function (e) {
+      var td = e.target.closest('td.cell.editable');
+      if (!td) return;
+      var cell = localCell({ year: state.year, row: +td.dataset.row, col: +td.dataset.col });
+      goAdd(state.year, +td.dataset.row, +td.dataset.col, cell ? cell.raw : '');
+    });
+
+    $('fYear').addEventListener('change', function () { fillWeekAndChurch(false); refreshPreview(); });
+    $('fWeek').addEventListener('change', refreshPreview);
+    $('fChurch').addEventListener('change', refreshPreview);
+    $('fName').addEventListener('input', refreshPreview);
+    $('saveBtn').addEventListener('click', function () { doSave(false); });
+    $('forceBtn').addEventListener('click', function () { doSave(true); });
+    $('clearBtn').addEventListener('click', function () { doSave(true, true); });
+
+    $('conflictFilter').addEventListener('click', function (e) {
+      var b = e.target.closest('button');
+      if (!b) return;
+      state.conflictFilter = b.dataset.f;
+      document.querySelectorAll('#conflictFilter button').forEach(function (x) { x.classList.toggle('active', x === b); });
+      renderConflicts();
+    });
+
+    $('addChurchBtn').addEventListener('click', function () { openChurchModal(null); });
+    $('modalBack').addEventListener('click', function (e) { if (e.target === $('modalBack')) closeModal(); });
+    document.addEventListener('keydown', function (e) { if (e.key === 'Escape') closeModal(); });
+
+    document.body.addEventListener('click', function (e) {
+      var a = e.target.closest('[data-action]');
+      if (!a) return;
+      var act = a.dataset.action;
+      if (act === 'edit-church') openChurchModal(a.dataset.name);
+      else if (act === 'close-modal') closeModal();
+      else if (act === 'add-svc') $('mSvcs').insertAdjacentHTML('beforeend', svcRowHtml());
+      else if (act === 'del-svc') a.closest('.svc-row').remove();
+      else if (act === 'save-church') saveChurchFromModal(a.dataset.name);
+      else if (act === 'open-preacher') {
+        e.preventDefault();
+        state.preacher = a.dataset.name;
+        $('preacherSearch').value = '';
+        renderPreacherList(); renderPreacherDetail(); show('preachers');
+      } else if (act === 'show-cell') {
+        show('overview');
+        setTimeout(function () { flashCell(+a.dataset.row, +a.dataset.col); }, 50);
+      } else if (act === 'edit-cell') {
+        var cell = localCell({ year: state.year, row: +a.dataset.row, col: +a.dataset.col });
+        goAdd(state.year, +a.dataset.row, +a.dataset.col, cell ? cell.raw : '');
+      } else if (act === 'add-for') {
+        goAdd(state.year, null, null, a.dataset.name);
+      }
+    });
+  }
+
+  bind();
+  load();
+})();
+</script>
