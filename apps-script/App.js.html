@@ -422,7 +422,7 @@
           (e.noConflict ? '<span class="chip blue">streaming / joint</span>' : '') +
           (e.raw.toUpperCase() !== p.name ? '<span class="chip" title="Exact text in the sheet">“' + esc(e.raw) + '”</span>' : '') + '</div>' +
           (e.note || e.theme ? '<div class="entry-theme" title="' + esc(e.theme) + '">' + esc(e.note || e.theme) + '</div>' : '') +
-          reasons.map(function (r) { return '<div class="entry-reason" style="color:' + (r.level === 'red' ? 'var(--red)' : '#B45309') + '">' + esc(r.reason) + '</div>'; }).join('') +
+          reasons.map(function (r) { return '<div class="entry-reason" style="color:' + (r.level === 'red' ? 'var(--red)' : 'var(--amber-text)') + '">' + esc(r.reason) + '</div>'; }).join('') +
           noteHtml(e.year, e.row, e.col) +
           '</div>' +
           '<div class="row">' + (flag ? '<span class="badge ' + flag + '">' + (flag === 'red' ? 'Conflict' : 'Check') + '</span>' : '') +
@@ -875,7 +875,7 @@
             return '<span class="chip blue">' + esc(DAYS[s.day] || s.day) + ' ' + esc(s.start) + '–' + esc(s.end) + '</span>';
           }).join('') : '<span class="badge amber">No service times yet</span>') + '</div>' +
           '<div class="small muted">In tabs: ' + (c.years.length ? c.years.join(', ') : 'none') +
-          (missing.length ? ' · <span style="color:#B45309">no column in ' + missing.join(', ') + '</span>' : '') + '</div></div>';
+          (missing.length ? ' · <span style="color:var(--amber-text)">no column in ' + missing.join(', ') + '</span>' : '') + '</div></div>';
       });
     });
     $('churchGrid').innerHTML = html || '<div class="card empty">No churches found.</div>';
@@ -963,7 +963,7 @@
     pill.classList.toggle('red', !!reds);
     setCount(pill, yearList.length);
     $('conflictTitle').textContent = 'Conflicts ' + state.year;
-    $('conflictRule').innerHTML = '<b style="color:var(--red)">' + reds + ' conflict' + (reds === 1 ? '' : 's') + '</b> · <b style="color:#B45309">' +
+    $('conflictRule').innerHTML = '<b style="color:var(--red)">' + reds + ' conflict' + (reds === 1 ? '' : 's') + '</b> · <b style="color:var(--amber-text)">' +
       (yearList.length - reds) + ' warning' + (yearList.length - reds === 1 ? '' : 's') + '</b><br>' +
       'Conflict = same preacher, same day, services overlap or are less than ' + m.settings.TRAVEL_BUFFER_MIN +
       ' min apart. Warning = same weekend but service times missing, or mentioned in the outside-AOG note.';
@@ -986,6 +986,28 @@
     $('dataProblems').innerHTML = probs.length
       ? '<div class="card pad"><h3>Data issues in tab ' + state.year + '</h3><ul class="small">' + probs.map(function (p) { return '<li>' + esc(p) + '</li>'; }).join('') + '</ul></div>'
       : '';
+  }
+
+  // ---------- theme ----------
+  var themeTimer;
+  function setTheme(t, remember) {
+    var root = document.documentElement;
+    root.classList.add('theme-anim');
+    root.setAttribute('data-theme', t);
+    clearTimeout(themeTimer);
+    themeTimer = setTimeout(function () { root.classList.remove('theme-anim'); }, 300);
+    if (remember) { try { localStorage.setItem('ps_theme', t); } catch (e) {} }
+    document.querySelectorAll('.theme-btn').forEach(function (b) { b.title = t === 'dark' ? 'Switch to light mode' : 'Switch to dark mode'; });
+  }
+  // Follow the device setting until the user picks a theme themselves.
+  if (window.matchMedia) {
+    var mq = matchMedia('(prefers-color-scheme: dark)');
+    var onSys = function (e) {
+      var saved = null;
+      try { saved = localStorage.getItem('ps_theme'); } catch (err) {}
+      if (!saved) setTheme(e.matches ? 'dark' : 'light', false);
+    };
+    if (mq.addEventListener) mq.addEventListener('change', onSys); else if (mq.addListener) mq.addListener(onSys);
   }
 
   // ---------- events ----------
@@ -1103,6 +1125,8 @@
       } else if (act === 'edit-ministry') {
         e.preventDefault();
         openMinistryModal(a.dataset.name);
+      } else if (act === 'toggle-theme') {
+        setTheme(document.documentElement.getAttribute('data-theme') === 'dark' ? 'light' : 'dark', true);
       } else if (act === 'add-for') {
         goAdd(state.year, null, null, a.dataset.name);
       }
