@@ -39,8 +39,17 @@ var Parser = (function () {
     TRAVEL_BUFFER_MIN: 60,
     DEFAULT_SERVICE_MIN: 120,
     READ_YEARS: [2025, 2026, 2027],
-    WRITE_YEARS: [2026, 2027]
+    WRITE_YEARS: [2026, 2027],
+    MINISTRIES: ['Family', 'Young Adult', 'Umum', 'Guest'],
+    CONFIRM_WINDOW_WEEKS: 8
   };
+
+  var STATUS_WORDS = {
+    CONFIRMED: 'confirmed', CONFIRM: 'confirmed', YES: 'confirmed', YA: 'confirmed', OK: 'confirmed',
+    DECLINED: 'declined', DECLINE: 'declined', NO: 'declined', TIDAK: 'declined', CANCELLED: 'declined', CANCELED: 'declined',
+    PENDING: 'pending'
+  };
+  var NOTE_KEY_RE = /^\s*(Status|For|Note|Updated)\s*:\s?(.*)$/i;
 
   var TITLE_RE = /^(PDT|PDP|PDM|PS|PST|KO|KAK|CE|BU|PAK|IBU|MR|MRS|MS|SDR|SDRI)\.?\s+/;
 
@@ -244,6 +253,97 @@ var Parser = (function () {
       }
     }
     return out.sort(function (x, y) { return x.canonical < y.canonical ? -1 : 1; });
+  }
+
+  // ---------- cell notes (status + note) ----------
+
+  /**
+   * Read a cell note. App-written notes look like:
+   *   Status: Confirmed / For: NAME / Note: free text (may span lines) / Updated: who · when
+   * Anything else is treated as a plain human note (status pending), never discarded.
+   */
+  function parseCellNote(text) {
+    var t = str(text).replace(/\r/g, '');
+    var out = { status: 'pending', forName: '', note: '', updated: '', structured: false };
+    if (!t.trim()) return out;
+    var lines = t.split('\n');
+    if (!lines.some(function (l) { return /^\s*(Status|For)\s*:/i.test(l); })) {
+      out.note = t.trim();
+      return out;
+    }
+    out.structured = true;
+    var current = null;
+    var extra = [];
+    lines.forEach(function (l) {
+      var m = l.match(NOTE_KEY_RE);
+      if (m) {
+        current = m[1].toUpperCase();
+        var v = m[2].trim();
+        if (current === 'STATUS') out.status = STATUS_WORDS[upperTrim(v)] || 'pending';
+        else if (current === 'FOR') out.forName = v;
+        else if (current === 'NOTE') out.note = v;
+        else if (current === 'UPDATED') out.updated = v;
+      } else if (current === 'NOTE') {
+        out.note += '\n' + l;
+      } else if (l.trim()) {
+        extra.push(l);              // stray text a person typed into the note
+      }
+    });
+    out.note = (out.note + (extra.length ? '\n' + extra.join('\n') : '')).trim();
+    return out;
+  }
+
+  function formatCellNote(o) {
+    var status = o.status === 'confirmed' ? 'Confirmed' : o.status === 'declined' ? 'Declined' : 'Pending';
+    var note = str(o.note).trim();
+    if (status === 'Pending' && !note) return '';
+    var lines = ['Status: ' + status];
+    if (str(o.forName).trim()) lines.push('For: ' + str(o.forName).trim());
+    if (note) lines.push('Note: ' + note);
+    if (o.by || o.at) lines.push('Updated: ' + [o.by, o.at].filter(Boolean).join(' · '));
+    return lines.join('\n');
+  }
+
+  /**
+   * For the one-time "move inline notes" tool: split "NAME (note) ✅" into a clean name and note text.
+   * Returns null when there is nothing to move, or when the marker matters to the conflict check
+   * (events, STREAMING/ONLINE) — those stay in the cell.
+   */
+  function splitInlineNote(raw, settings) {
+    var text = str(raw);
+    if (!text.trim()) return null;
+    var cls = classifyCell(text, settings);
+    if (!cls || cls.type !== 'person' || cls.noConflict) return null;
+    var parts = [];
+    var clean = text.replace(/\(([^)]*)\)?/g, function (m, inner) {
+      if (inner.trim()) parts.push(inner.trim());
+      return ' ';
+    });
+    if (/[\u2705\u2714\u2611]/.test(clean)) {
+      parts.push('✅');
+      clean = clean.replace(/[\u2705\u2714\u2611\uFE0F]/g, ' ');
+    }
+    if (/\?\s*$/.test(clean)) {
+      parts.push('?');
+      clean = clean.replace(/\?\s*$/, '');
+    }
+    clean = clean.replace(/\s+/g, ' ').trim();
+    if (!parts.length || !clean) return null;
+    return { clean: clean, note: parts.join('; ') };
+  }
+
+  /** _PREACHERS rows: Name | Ministry  →  {CANONICAL NAME: ministry} */
+  function parsePreachers(rows, canon) {
+    var map = {};
+    (rows || []).forEach(function (r, i) {
+      if (i === 0 && upperTrim(r[0]) === 'NAME') return;
+      var n = normalizeName(r[0]);
+      if (!n) return;
+      n = canon ? canon(n) : n;
+      var m = str(r[1]).trim();
+      if (m) map[n] = m;
+    });
+    return map;
   }
 
   // ---------- settings / helper tabs ----------
@@ -499,8 +599,10 @@ var Parser = (function () {
     var aliases = parseAliases(input.aliasRows);
     var churches = parseChurches(input.churchRows, settings);
     var canon = function (n) { return aliases[n] || n; };
+    var ministries = parsePreachers(input.preacherRows, canon);
 
     var preachers = {};
+    var notes = {};
     var conflicts = [];
     var cellFlags = {};
     var rawCounts = {};
@@ -529,6 +631,7 @@ var Parser = (function () {
       };
       var colToChurch = {};
       yearOut.churches.forEach(function (c) { colToChurch[c.col] = c.name; });
+      var noteGrid = y.notes || [];
 
       parsed.weeks.forEach(function (w) {
         var weekOut = {
@@ -550,16 +653,31 @@ var Parser = (function () {
             cls.joint = true;
           }
           var names = cls.names.map(canon);
-          weekOut.cells[col] = { raw: raw, type: cls.type, names: names, noConflict: cls.noConflict, joint: !!cls.joint };
+          var noteInfo = parseCellNote((noteGrid[w.row - 1] || [])[col - 1]);
+          var status = null, stale = false;
+          if (cls.type === 'person') {
+            status = noteInfo.status;
+            if (noteInfo.structured && noteInfo.forName) {
+              var forNames = splitNames(noteInfo.forName).map(canon).join('|');
+              if (forNames !== names.join('|') && status !== 'pending') { status = 'pending'; stale = true; }
+            }
+          }
+          var key = y.year + '|' + w.row + '|' + col;
+          if (noteInfo.note || noteInfo.updated) notes[key] = { text: noteInfo.note, updated: noteInfo.updated };
+          weekOut.cells[col] = {
+            raw: raw, type: cls.type, names: names, noConflict: cls.noConflict, joint: !!cls.joint,
+            status: status, stale: stale, hasNote: !!noteInfo.note
+          };
           names.forEach(function (n) {
             rawCounts[n] = (rawCounts[n] || 0) + 1;
             var p = preachers[n] || (preachers[n] = { name: n, entries: [] });
             p.entries.push({
               year: y.year, row: w.row, col: +col, church: colToChurch[col],
               iso: w.iso, pretty: w.pretty, theme: w.theme, note: w.note,
-              raw: raw, noConflict: cls.noConflict
+              raw: raw, noConflict: cls.noConflict, status: status, stale: stale
             });
-            if (!cls.noConflict) (byName[n] = byName[n] || []).push({ col: +col, church: colToChurch[col] });
+            // Declined bookings will not happen, so they cannot clash.
+            if (!cls.noConflict && status !== 'declined') (byName[n] = byName[n] || []).push({ col: +col, church: colToChurch[col] });
           });
         });
 
@@ -615,6 +733,7 @@ var Parser = (function () {
       var p = preachers[n];
       p.entries.sort(function (a, b) { return a.iso < b.iso ? -1 : a.iso > b.iso ? 1 : 0; });
       p.count = p.entries.length;
+      p.ministry = ministries[p.name] || '';
       return p;
     }).sort(function (a, b) { return a.name < b.name ? -1 : 1; });
 
@@ -636,7 +755,8 @@ var Parser = (function () {
       cellFlags: cellFlags,
       churches: churchList,
       aliasCount: Object.keys(aliases).length,
-      nameCounts: rawCounts
+      nameCounts: rawCounts,
+      notes: notes   // private: Code.gs strips this (and hasNote) before sending to viewers
     };
   }
 
@@ -654,6 +774,10 @@ var Parser = (function () {
     parseSettings: parseSettings,
     parseAliases: parseAliases,
     parseChurches: parseChurches,
+    parseCellNote: parseCellNote,
+    formatCellNote: formatCellNote,
+    parsePreachers: parsePreachers,
+    splitInlineNote: splitInlineNote,
     detectLayout: detectLayout,
     parseYear: parseYear,
     compareChurches: compareChurches,

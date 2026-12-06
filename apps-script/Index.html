@@ -32,8 +32,13 @@
         </button>
         <button class="nav-item" data-view="add" data-edit="1">
           <svg class="i" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="17" rx="2"/><path d="M3 9h18M8 2v4M16 2v4M12 12v6M9 15h6"/></svg>
-          Add schedule
+          Add / edit
           <span class="lock-ic"></span>
+        </button>
+        <button class="nav-item" data-view="confirm">
+          <svg class="i" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="m8 12.5 2.8 2.8L16.5 9"/></svg>
+          Confirmations
+          <span class="count count-pill" id="pendingCount">0</span>
         </button>
         <button class="nav-item" data-view="churches">
           <svg class="i" viewBox="0 0 24 24"><path d="M12 2v5M10 4h4M5 21V11l7-4 7 4v10"/><path d="M3 21h18M10 21v-5h4v5"/></svg>
@@ -94,6 +99,9 @@
                 <span><span class="dot red"></span> Conflict</span>
                 <span><span class="dot amber"></span> Warning</span>
                 <span><i>Italic</i> = event / not a preacher</span>
+                <span><span class="st confirmed">✓</span>Confirmed</span>
+                <span><span class="st pending"></span>Pending</span>
+                <span><span class="st declined">✕</span>Declined</span>
                 <span id="overviewHint"></span>
               </div>
             </div>
@@ -104,7 +112,7 @@
         </section>
 
         <section class="view" id="view-add">
-          <div class="page-head"><div><h2>Add schedule</h2><div class="muted">Pick a weekend and a church, then a preacher. Conflicts are checked against the sheet before saving.</div></div></div>
+          <div class="page-head"><div><h2>Add / edit schedule</h2><div class="muted">Pick a weekend and a church, then set the preacher, confirmation status and a note. Conflicts are checked against the sheet before saving.</div></div></div>
           <div class="card" id="addLocked" style="max-width:980px"></div>
           <div class="card pad" id="addForm" style="max-width:980px">
             <div class="form-grid">
@@ -118,6 +126,21 @@
               </div>
             </div>
             <div class="preview" id="addPreview"></div>
+            <div class="form-grid two" style="margin-top:16px">
+              <div class="field">
+                <label>Confirmation</label>
+                <div class="seg status-seg" id="fStatus">
+                  <button type="button" data-s="pending">Pending</button>
+                  <button type="button" data-s="confirmed">Confirmed</button>
+                  <button type="button" data-s="declined">Declined</button>
+                </div>
+                <div class="small muted" id="fStatusHint"></div>
+              </div>
+              <div class="field">
+                <label for="fNote">Note <span class="muted">(only editors can see this)</span></label>
+                <textarea class="input" id="fNote" rows="3" maxlength="2000" placeholder="e.g. theme requested, contact person, bring own band…"></textarea>
+              </div>
+            </div>
             <div class="row" style="margin-top:16px">
               <span class="spacer"></span>
               <button class="btn" id="clearBtn" title="Empty this cell">Clear cell</button>
@@ -125,6 +148,31 @@
               <button class="btn primary" id="saveBtn">Save</button>
             </div>
           </div>
+        </section>
+
+        <section class="view" id="view-confirm">
+          <div class="page-head">
+            <div>
+              <h2>Confirmations</h2>
+              <div class="muted" id="confirmSub">Upcoming bookings and whether the preacher has confirmed.</div>
+            </div>
+            <span class="spacer"></span>
+            <select class="input" id="cWindow" style="width:auto">
+              <option value="4">Next 4 weeks</option>
+              <option value="8">Next 8 weeks</option>
+              <option value="13">Next 3 months</option>
+              <option value="26">Next 6 months</option>
+              <option value="0">All upcoming</option>
+            </select>
+            <select class="input" id="cMinistry" style="width:auto"></select>
+            <div class="seg" id="cFilter">
+              <button class="active" data-f="pending">Pending</button>
+              <button data-f="declined">Declined</button>
+              <button data-f="confirmed">Confirmed</button>
+              <button data-f="all">All</button>
+            </div>
+          </div>
+          <div id="confirmList"></div>
         </section>
 
         <section class="view" id="view-churches">

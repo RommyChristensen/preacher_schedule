@@ -107,6 +107,49 @@ test('layout detection with a MATRIX region row above the header', () => {
   assert.strictEqual(l.diluarCol, 8);
 });
 
+test('cell notes: round trip, free text kept, multi-line notes', () => {
+  const txt = P.formatCellNote({ status: 'confirmed', forName: 'LUKE WATERS', note: 'line 1\nline 2', by: 'Rommy', at: '2026-12-06 14:03' });
+  const back = P.parseCellNote(txt);
+  assert.strictEqual(back.status, 'confirmed');
+  assert.strictEqual(back.forName, 'LUKE WATERS');
+  assert.strictEqual(back.note, 'line 1\nline 2');
+  const human = P.parseCellNote('SPECIAL SERVICE:\n\nSTEP IN READY');
+  assert.strictEqual(human.status, 'pending');
+  assert.strictEqual(human.structured, false);
+  assert.strictEqual(human.note, 'SPECIAL SERVICE:\n\nSTEP IN READY');
+  assert.strictEqual(P.formatCellNote({ status: 'pending', note: '' }), '');
+});
+
+test('status: stale when the name changed, declined skips conflicts, notes kept separate', () => {
+  const values = grid([
+    ['', 'JANUARI', '9-10', '', '', 'BETA', 'BETA', '', ''],      // would be red (overlap)
+    ['', '', '16-17', '', 'NEW NAME', '', '', '', '']
+  ]);
+  const notes = [];
+  notes[1] = []; notes[1][5] = 'Status: Declined\nFor: BETA';                         // sheet row 2, col F
+  notes[2] = []; notes[2][4] = 'Status: Confirmed\nFor: OLD NAME\nNote: secret phone'; // sheet row 3, col E
+  const m = P.buildModel({ years: [{ year: 2027, values, notes }], churchRows, aliasRows: [], settingsRows: [],
+    preacherRows: [['Name', 'Ministry'], ['beta', 'Young Adult']] });
+  assert.strictEqual(m.conflicts.length, 0, 'declined booking must not conflict');
+  const w0 = m.years[0].weeks[0], w1 = m.years[0].weeks[1];
+  assert.strictEqual(w0.cells[6].status, 'declined');
+  assert.strictEqual(w0.cells[7].status, 'pending');
+  assert.strictEqual(w1.cells[5].status, 'pending');
+  assert.strictEqual(w1.cells[5].stale, true);
+  assert.strictEqual(m.notes['2027|3|5'].text, 'secret phone');
+  assert.ok(!JSON.stringify(m.years).includes('secret phone'), 'note text must only live in model.notes');
+  assert.strictEqual(m.preachers.find(p => p.name === 'BETA').ministry, 'Young Adult');
+});
+
+test('splitInlineNote moves markers but leaves streaming/events alone', () => {
+  assert.deepStrictEqual(P.splitInlineNote('LUKE WATERS (CONFIRM) ', S), { clean: 'LUKE WATERS', note: 'CONFIRM' });
+  assert.deepStrictEqual(P.splitInlineNote('TEGAR EKSAFANDI\n(CONFIRM)', S), { clean: 'TEGAR EKSAFANDI', note: 'CONFIRM' });
+  assert.deepStrictEqual(P.splitInlineNote('She Sonia ✅', S), { clean: 'She Sonia', note: '✅' });
+  assert.strictEqual(P.splitInlineNote('MARGARET WU (STREAMING)', S), null);
+  assert.strictEqual(P.splitInlineNote('PPM (ALL)', S), null);
+  assert.strictEqual(P.splitInlineNote('ANGELA', S), null);
+});
+
 // Optional: run against an exported copy of the real workbook.
 // FIXTURE=/path/to/fixture.json node --test tests/
 if (process.env.FIXTURE) {

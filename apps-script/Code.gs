@@ -6,7 +6,11 @@
  *   _CHURCHES  Church | Region | Day | Start | End     (one row per service)
  *   _ALIASES   Variant | Canonical | Approved | Reason (only Approved = YES is applied)
  *   _SETTINGS  Key | Value | Description
+ *   _PREACHERS Name | Ministry                        (blank ministry = own ministry)
  *   _LOG       Time | Editor | Action | Tab | Cell | Old | New
+ *
+ * Booking status and notes live in each cell's Google Sheets note (see Parser.parseCellNote).
+ * Status is public; note text is only returned to unlocked editors.
  *
  * Security model
  *   The web app runs as the deploying account, so anyone who opens it can read.
@@ -20,6 +24,8 @@ var TAB_CHURCHES = '_CHURCHES';
 var TAB_ALIASES = '_ALIASES';
 var TAB_SETTINGS = '_SETTINGS';
 var TAB_LOG = '_LOG';
+var TAB_PREACHERS = '_PREACHERS';
+var NOTE_MAX = 2000;
 var SESSION_SECONDS = 6 * 60 * 60;       // CacheService maximum
 var LOGIN_MAX_FAILS = 10;                // per LOGIN_WINDOW_SECONDS, across all users
 var LOGIN_WINDOW_SECONDS = 15 * 60;
@@ -40,6 +46,7 @@ function onOpen() {
     .addSeparator()
     .addItem('Set up helper tabs', 'setup')
     .addItem('Refresh name suggestions', 'refreshAliasSuggestions')
+    .addItem('Move inline notes into cell notes…', 'moveInlineNotes')
     .addSeparator()
     .addItem('Set editor password', 'setEditorPassword')
     .addItem('Sign out all editors', 'revokeAllSessions')
@@ -209,6 +216,7 @@ function collectInput_(ss, overrides) {
     var sh = ss.getSheetByName(String(y));
     if (!sh) return;
     var values = readYearValues_(ss, sh);
+    var notes = sh.getDataRange().getNotes();
     if (overrides && overrides.year === y) {
       while (values.length < overrides.row) values.push([]);
       var r = values[overrides.row - 1];
@@ -220,27 +228,51 @@ function collectInput_(ss, overrides) {
       sheetName: sh.getName(),
       gid: sh.getSheetId(),
       writable: settings.WRITE_YEARS.indexOf(y) >= 0,
-      values: values
+      values: values,
+      notes: notes
     });
   });
   return {
     years: years,
     churchRows: readTab_(ss, TAB_CHURCHES),
     aliasRows: readTab_(ss, TAB_ALIASES),
-    settingsRows: readTab_(ss, TAB_SETTINGS)
+    settingsRows: readTab_(ss, TAB_SETTINGS),
+    preacherRows: readTab_(ss, TAB_PREACHERS)
   };
 }
 
 // ---------- API used by the web app ----------
 
-function getAppData() {
+/**
+ * Everything the page needs. Note text (and which cells have one) is only included
+ * when `token` is a valid editor session; everyone else gets names, status and ministry.
+ */
+function getAppData(token) {
   var ss = getSS_();
   var model = Parser.buildModel(collectInput_(ss));
+  var isEditor = !!(token && readSession_(token));
   delete model.nameCounts;
+  if (!isEditor) stripPrivate_(model);
   model.sheetUrl = ss.getUrl();
   model.setupDone = !!ss.getSheetByName(TAB_CHURCHES);
   model.hasPassword = hasPassword_();
   return model;
+}
+
+function stripPrivate_(model) {
+  delete model.notes;
+  model.years.forEach(function (y) {
+    y.weeks.forEach(function (w) {
+      Object.keys(w.cells).forEach(function (c) { delete w.cells[c].hasNote; });
+    });
+  });
+}
+
+/** Notes only, for an editor who just unlocked. */
+function getPrivateData(token) {
+  requireEditor_(token);
+  var model = Parser.buildModel(collectInput_(getSS_()));
+  return { notes: model.notes };
 }
 
 /**
@@ -252,14 +284,38 @@ function previewAssignment(req) {
   validateTarget_(ss, req);
   var sh = ss.getSheetByName(String(req.year));
   var current = cellText_(ss, sh, req.row, req.col);
-  return { current: current, conflicts: conflictsFor_(ss, req) };
+  var info = Parser.parseCellNote(sh.getRange(req.row, req.col).getNote());
+  var stale = info.structured && info.forName && !sameName_(info.forName, current);
+  var nameChanged = !sameName_(req.name, current);
+  return {
+    current: current,
+    status: stale ? 'pending' : info.status,
+    stale: !!stale,
+    note: req.token && readSession_(req.token) ? info.note : null,
+    conflicts: nameChanged ? conflictsFor_(ss, req) : []
+  };
+}
+
+function sameName_(a, b) {
+  return String(a || '').replace(/\s+/g, ' ').trim().toUpperCase() === String(b || '').replace(/\s+/g, ' ').trim().toUpperCase();
+}
+
+function stamp_(ss) {
+  return Utilities.formatDate(new Date(), ss.getSpreadsheetTimeZone(), 'yyyy-MM-dd HH:mm');
+}
+
+function normStatus_(s) {
+  s = String(s || '').toLowerCase();
+  return s === 'confirmed' || s === 'declined' ? s : 'pending';
 }
 
 /**
- * Save a name into a cell.
- * req: { year, row, col, name, expected, force }
+ * Save a name (and optionally its status and note) into a cell.
+ * req: { token, year, row, col, name, expected, force, status?, note? }
  *  - expected: the cell text the user saw; if the sheet changed since, nothing is written.
  *  - force: write even when there are conflicts.
+ *  - status/note: omitted = keep. A new name without a status resets it to Pending.
+ *  - an empty name clears the cell and its note.
  */
 function saveAssignment(req) {
   var session = requireEditor_(req && req.token);
@@ -273,19 +329,141 @@ function saveAssignment(req) {
     if (String(req.expected || '').trim() !== current.trim()) {
       return { ok: false, changed: true, current: current };
     }
-    var conflicts = conflictsFor_(ss, req);
+    var newVal = String(req.name || '').trim();
+    var nameChanged = !sameName_(newVal, current);
+    var conflicts = nameChanged ? conflictsFor_(ss, req) : [];
     if (conflicts.length && !req.force) {
       return { ok: false, conflicts: conflicts, current: current };
     }
-    var newVal = String(req.name || '').trim();
-    sh.getRange(req.row, req.col).setValue(newVal);
-    logEdit_(ss, session.name, newVal ? (current ? 'replace' : 'add') : 'clear', sh.getName(),
-      sh.getRange(req.row, req.col).getA1Notation(), current, newVal + (conflicts.length ? '  [saved with conflict]' : ''));
+    var range = sh.getRange(req.row, req.col);
+    var a1 = range.getA1Notation();
+    var before = Parser.parseCellNote(range.getNote());
+    if (!newVal) {
+      range.setValue('');
+      range.setNote('');
+      logEdit_(ss, session.name, 'clear', sh.getName(), a1, current + (before.note ? ' | note: ' + before.note : ''), '');
+      SpreadsheetApp.flush();
+      return { ok: true, conflicts: [] };
+    }
+    var status = req.status !== undefined && req.status !== null ? normStatus_(req.status)
+      : (nameChanged ? 'pending' : before.status);
+    var note = req.note !== undefined && req.note !== null ? String(req.note).slice(0, NOTE_MAX) : before.note;
+    if (nameChanged) range.setValue(newVal);
+    range.setNote(Parser.formatCellNote({ status: status, forName: newVal, note: note, by: session.name, at: stamp_(ss) }));
+    var changes = [];
+    if (nameChanged) changes.push((current ? 'replace' : 'add'));
+    if (status !== before.status || nameChanged) changes.push('status ' + status);
+    if (note.trim() !== before.note.trim()) changes.push('note');
+    logEdit_(ss, session.name, changes.join(', ') || 'save', sh.getName(), a1,
+      current + ' [' + before.status + ']',
+      newVal + ' [' + status + ']' + (note.trim() !== before.note.trim() ? ' | note: ' + note : '') +
+      (conflicts.length ? '  [saved with conflict]' : ''));
     SpreadsheetApp.flush();
     return { ok: true, conflicts: conflicts };
   } finally {
     lock.releaseLock();
   }
+}
+
+/**
+ * One-click Confirm / Decline / Pending.
+ * req: { token, year, row, col, status, expectedName }
+ */
+function setStatus(req) {
+  var session = requireEditor_(req && req.token);
+  var ss = getSS_();
+  validateTarget_(ss, req);
+  var lock = LockService.getDocumentLock() || LockService.getScriptLock();
+  if (!lock.tryLock(15000)) throw new Error('Someone else is saving right now. Please try again.');
+  try {
+    var sh = ss.getSheetByName(String(req.year));
+    var current = cellText_(ss, sh, req.row, req.col);
+    if (!current.trim() || !sameName_(current, req.expectedName)) {
+      return { ok: false, changed: true, current: current };
+    }
+    var range = sh.getRange(req.row, req.col);
+    var before = Parser.parseCellNote(range.getNote());
+    var status = normStatus_(req.status);
+    range.setNote(Parser.formatCellNote({ status: status, forName: current.trim(), note: before.note, by: session.name, at: stamp_(ss) }));
+    logEdit_(ss, session.name, 'status ' + status, sh.getName(), range.getA1Notation(),
+      current + ' [' + before.status + ']', current + ' [' + status + ']');
+    return { ok: true, status: status };
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+/** Set which ministry a preacher belongs to. req: { token, name, ministry } (blank = own ministry). */
+function savePreacher(req) {
+  var session = requireEditor_(req && req.token);
+  var ss = getSS_();
+  ensureHelperTabs_(ss);
+  var name = Parser.normalizeName(req.name);
+  if (!name) throw new Error('Preacher name is required.');
+  var ministry = String(req.ministry || '').trim().slice(0, 40);
+  var lock = LockService.getDocumentLock() || LockService.getScriptLock();
+  if (!lock.tryLock(15000)) throw new Error('Someone else is saving right now. Please try again.');
+  try {
+    var sh = ss.getSheetByName(TAB_PREACHERS);
+    var data = sh.getDataRange().getValues();
+    var before = '';
+    for (var i = data.length - 1; i >= 1; i--) {
+      if (Parser.normalizeName(data[i][0]) === name) {
+        before = String(data[i][1] || '');
+        sh.deleteRow(i + 1);
+      }
+    }
+    if (ministry) sh.appendRow([name, ministry]);
+    logEdit_(ss, session.name, 'ministry', TAB_PREACHERS, name, before, ministry);
+    return { ok: true };
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+/**
+ * Menu only: move "(…)", "✅" and a trailing "?" out of name cells into the cell note,
+ * for the writable years. Cells whose markers matter to the conflict check
+ * (STREAMING, ONLINE, event words) are left alone.
+ */
+function moveInlineNotes() {
+  var ui = requireSheetUi_();
+  var ss = getSS_();
+  var settings = loadSettings_(ss);
+  var plan = [];
+  settings.WRITE_YEARS.forEach(function (y) {
+    var sh = ss.getSheetByName(String(y));
+    if (!sh) return;
+    var values = readYearValues_(ss, sh);
+    var notes = sh.getDataRange().getNotes();
+    var parsed = Parser.parseYear(values, y);
+    if (!parsed.layout) return;
+    parsed.weeks.forEach(function (w) {
+      parsed.layout.churches.forEach(function (c) {
+        var raw = String((values[w.row - 1] || [])[c.col] || '');
+        var split = Parser.splitInlineNote(raw, settings);
+        if (split) plan.push({ sh: sh, row: w.row, col: c.col + 1, raw: raw, split: split, note: (notes[w.row - 1] || [])[c.col] || '' });
+      });
+    });
+  });
+  if (!plan.length) { ui.alert('No inline notes found in ' + settings.WRITE_YEARS.join(', ') + '.'); return; }
+  var sample = plan.slice(0, 8).map(function (p) {
+    return p.sh.getName() + ' ' + p.sh.getRange(p.row, p.col).getA1Notation() + ': "' + p.raw.replace(/\n/g, ' ') + '" → "' + p.split.clean + '" + note "' + p.split.note + '"';
+  }).join('\n');
+  var ok = ui.alert('Move inline notes',
+    plan.length + ' cells will be cleaned. The removed text goes into each cell\'s note; status stays Pending.\n\n' + sample +
+    (plan.length > 8 ? '\n…' : '') + '\n\nContinue?', ui.ButtonSet.YES_NO);
+  if (ok !== ui.Button.YES) return;
+  var stamp = stamp_(ss);
+  plan.forEach(function (p) {
+    var range = p.sh.getRange(p.row, p.col);
+    var before = Parser.parseCellNote(p.note);
+    var note = [before.note, p.split.note].filter(Boolean).join('\n');
+    range.setValue(p.split.clean);
+    range.setNote(Parser.formatCellNote({ status: before.status, forName: p.split.clean, note: note, by: 'inline-notes move', at: stamp }));
+    logEdit_(ss, 'inline-notes move', 'move note', p.sh.getName(), range.getA1Notation(), p.raw, p.split.clean + ' | note: ' + p.split.note);
+  });
+  ui.alert('Done. ' + plan.length + ' cells cleaned. Every change is in the _LOG tab.');
 }
 
 function conflictsFor_(ss, req) {
@@ -466,12 +644,13 @@ function ensureHelperTabs_(ss) {
   var defs = [
     [TAB_CHURCHES, ['Church', 'Region', 'Day (SAT/SUN/FRI)', 'Start (HH:MM)', 'End (HH:MM)']],
     [TAB_ALIASES, ['Variant', 'Canonical', 'Approved (YES)', 'Reason']],
-    [TAB_SETTINGS, ['Key', 'Value', 'Description']]
+    [TAB_SETTINGS, ['Key', 'Value', 'Description']],
+    [TAB_PREACHERS, ['Name', 'Ministry (blank = ours)']]
   ];
   defs.forEach(function (d) {
     if (ss.getSheetByName(d[0])) return;
     var sh = ss.insertSheet(d[0], ss.getNumSheets());
-    sh.getRange(1, 1, 1, d[1].length).setValues([d[1]]).setFontWeight('bold').setBackground('#EADBC8');
+    sh.getRange(1, 1, 1, d[1].length).setValues([d[1]]).setFontWeight('bold').setBackground('#E5E7EB');
     sh.setFrozenRows(1);
     created.push(d[0]);
   });
@@ -487,5 +666,19 @@ function ensureHelperTabs_(ss) {
       ['WRITE_YEARS', s.WRITE_YEARS.join(', '), 'Year tabs the app may write to']
     ]);
   }
+  addMissingSettings_(ss);
   return created;
+}
+
+/** Add settings keys introduced after the _SETTINGS tab was first created. Existing values are kept. */
+function addMissingSettings_(ss) {
+  var sh = ss.getSheetByName(TAB_SETTINGS);
+  if (!sh) return;
+  var have = {};
+  sh.getDataRange().getValues().forEach(function (r) { have[String(r[0]).trim().toUpperCase()] = true; });
+  var s = Parser.DEFAULT_SETTINGS;
+  [
+    ['MINISTRIES', s.MINISTRIES.join(', '), 'Ministry choices for guest preachers (blank = ours)'],
+    ['CONFIRM_WINDOW_WEEKS', s.CONFIRM_WINDOW_WEEKS, 'How many weeks ahead the Confirmations page shows by default']
+  ].forEach(function (row) { if (!have[row[0]]) sh.appendRow(row); });
 }

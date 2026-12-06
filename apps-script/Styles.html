@@ -221,6 +221,34 @@
   .locked-panel { display: flex; gap: 16px; align-items: center; padding: 22px; }
   .locked-panel .ic { width: 44px; height: 44px; border-radius: 12px; background: var(--blue-soft); color: var(--blue); display: grid; place-items: center; }
 
+  .form-grid.two { grid-template-columns: 1fr 2fr; }
+  textarea.input { resize: vertical; min-height: 70px; font: inherit; }
+  .status-seg button.active[data-s=confirmed] { background: var(--blue); color: #fff; }
+  .status-seg button.active[data-s=declined] { background: var(--red); color: #fff; }
+
+  /* ---------- status markers ---------- */
+  .st { display: inline-flex; align-items: center; justify-content: center; width: 15px; height: 15px; border-radius: 50%;
+        font-size: 10px; font-weight: 700; margin-right: 5px; vertical-align: -2px; flex: 0 0 15px; }
+  .st.confirmed { background: var(--blue); color: #fff; }
+  .st.pending { border: 1.5px solid var(--line-2); }
+  .st.declined { background: var(--red); color: #fff; }
+  .grid td.cell.declined .nm { text-decoration: line-through; color: var(--muted); }
+  .note-ic { display: inline-block; margin-left: 4px; color: var(--muted); font-size: 11px; cursor: help; }
+  .badge.gray { background: var(--soft); color: var(--text-2); }
+  .ministry { display: inline-flex; padding: 1px 7px; border-radius: 6px; font-size: 11px; font-weight: 500;
+              background: var(--text); color: #fff; white-space: nowrap; }
+  .note-text { margin-top: 6px; font-size: 12px; color: var(--text-2); background: var(--surface); border: 1px solid var(--line);
+               border-radius: 8px; padding: 6px 9px; white-space: pre-wrap; }
+
+  /* ---------- confirmations ---------- */
+  .wk-group { margin-bottom: 18px; }
+  .wk-group h3 { margin: 0 0 8px 2px; }
+  .c-item { display: grid; grid-template-columns: 1fr auto; gap: 14px; padding: 12px 18px; border-bottom: 1px solid var(--line); align-items: center; }
+  .c-item:last-child { border-bottom: 0; }
+  .c-main { min-width: 0; }
+  .c-main .row { gap: 8px; }
+  .c-actions { display: flex; gap: 6px; flex-wrap: wrap; justify-content: flex-end; }
+
   /* ---------- churches ---------- */
   .church-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(270px, 1fr)); gap: 14px; }
   .church { padding: 16px 18px; display: flex; flex-direction: column; gap: 10px; }
@@ -279,7 +307,9 @@
     .grid-wrap { max-height: calc(100vh - 190px); }
   }
   @media (max-width: 560px) {
-    .form-grid { grid-template-columns: 1fr; }
+    .form-grid, .form-grid.two { grid-template-columns: 1fr; }
+    .c-item { grid-template-columns: 1fr; }
+    .c-actions { justify-content: flex-start; }
     .entry { grid-template-columns: 52px 1fr; gap: 12px; padding: 12px; }
     .entry > :last-child { grid-column: 2; }
     .datebox b { font-size: 14px; }
