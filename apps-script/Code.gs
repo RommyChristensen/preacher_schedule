@@ -32,11 +32,24 @@ var LOGIN_WINDOW_SECONDS = 15 * 60;
 
 // ---------- web app / menu ----------
 
-function doGet() {
-  return HtmlService.createTemplateFromFile('Index')
-    .evaluate()
+// Phone launcher hosted on GitHub Pages (docs/ in the repository). It shows this web app in a frame.
+var LAUNCHER_URL = 'https://rommychristensen.github.io/preacher_schedule/';
+
+function doGet(e) {
+  var t = HtmlService.createTemplateFromFile('Index');
+  var env = {
+    launcherUrl: LAUNCHER_URL,
+    fromLauncher: !!(e && e.parameter && e.parameter.src === 'launcher')
+  };
+  // Escape "<" so the JSON can't close the <script> tag it is placed in.
+  t.appEnv = JSON.stringify(env).replace(/</g, '\\u003c');
+  var out = t.evaluate()
     .setTitle('Preacher Schedule')
-    .addMetaTag('viewport', 'width=device-width, initial-scale=1');
+    .addMetaTag('viewport', 'width=device-width, initial-scale=1')
+    // Needed so the phone launcher can show the app inside its frame. Edits still need the password.
+    .setXFrameOptionsMode(HtmlService.XFrameOptionsMode.ALLOWALL);
+  try { out.setFaviconUrl(LAUNCHER_URL + 'favicon.png'); } catch (err) { /* icon is optional */ }
+  return out;
 }
 
 function onOpen() {
@@ -161,7 +174,9 @@ function logEdit_(ss, editor, action, tab, cell, oldVal, newVal) {
 
 function openAppDialog() {
   requireSheetUi_();
-  var html = HtmlService.createTemplateFromFile('Index').evaluate().setWidth(1280).setHeight(820);
+  var t = HtmlService.createTemplateFromFile('Index');
+  t.appEnv = JSON.stringify({ launcherUrl: LAUNCHER_URL, fromLauncher: false });
+  var html = t.evaluate().setWidth(1280).setHeight(820);
   SpreadsheetApp.getUi().showModalDialog(html, 'Preacher Schedule');
 }
 

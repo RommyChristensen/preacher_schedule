@@ -1,0 +1,109 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>Preacher Schedule</title>
+  <meta name="description" content="Preacher schedule for AOG Jakarta, Jabar & Banten">
+  <link rel="manifest" href="manifest.webmanifest">
+  <link rel="icon" type="image/png" href="favicon.png">
+  <link rel="apple-touch-icon" href="apple-touch-icon.png">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-title" content="Preachers">
+  <meta name="apple-mobile-web-app-status-bar-style" content="default">
+  <meta name="theme-color" content="#FFFFFF" media="(prefers-color-scheme: light)">
+  <meta name="theme-color" content="#0B0B0C" media="(prefers-color-scheme: dark)">
+  <style>
+    :root { --bg: #FFFFFF; --text: #0A0A0A; --muted: #71717A; --line: #E4E4E7; --blue: #2563EB; color-scheme: light dark; }
+    @media (prefers-color-scheme: dark) { :root { --bg: #0B0B0C; --text: #F4F4F5; --muted: #A1A1AA; --line: #27272A; --blue: #3B82F6; } }
+    html, body { margin: 0; height: 100%; background: var(--bg); color: var(--text); }
+    body {
+      font-family: Inter, system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif; font-size: 15px;
+      padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left);
+      box-sizing: border-box; overflow: hidden;
+    }
+    #app { display: block; width: 100%; height: 100%; border: 0; opacity: 0; transition: opacity .3s ease; }
+    #app.ready { opacity: 1; }
+    .screen { position: fixed; inset: 0; display: none; flex-direction: column; align-items: center; justify-content: center;
+              gap: 14px; padding: 32px; text-align: center; background: var(--bg); }
+    .screen.show { display: flex; }
+    .logo { width: 64px; height: 64px; border-radius: 15px; }
+    .spinner { width: 26px; height: 26px; border-radius: 50%; border: 3px solid var(--line); border-top-color: var(--blue); animation: spin .8s linear infinite; }
+    @keyframes spin { to { transform: rotate(360deg); } }
+    h1 { font-size: 18px; margin: 0; font-weight: 600; }
+    p { margin: 0; color: var(--muted); max-width: 340px; line-height: 1.45; }
+    button { font: inherit; border: 0; border-radius: 10px; padding: 10px 18px; background: var(--blue); color: #fff; font-weight: 500; cursor: pointer; }
+    code { font-size: 13px; }
+    @media (prefers-reduced-motion: reduce) { .spinner { animation: none; } #app { transition: none; } }
+  </style>
+</head>
+<body>
+  <iframe id="app" title="Preacher Schedule" allow="clipboard-write"></iframe>
+
+  <div class="screen show" id="loading">
+    <img class="logo" src="icon-192.png" alt="">
+    <div class="spinner"></div>
+  </div>
+  <div class="screen" id="slow">
+    <img class="logo" src="icon-192.png" alt="">
+    <h1>Still loading…</h1>
+    <p>The connection seems slow.</p>
+    <button type="button" data-retry>Try again</button>
+  </div>
+  <div class="screen" id="offline">
+    <img class="logo" src="icon-192.png" alt="">
+    <h1>You're offline</h1>
+    <p>Connect to the internet to see the schedule.</p>
+    <button type="button" data-retry>Try again</button>
+  </div>
+  <div class="screen" id="setup">
+    <img class="logo" src="icon-192.png" alt="">
+    <h1>Launcher not set up yet</h1>
+    <p>Put the web app URL (ending in <code>/exec</code>) into <code>docs/config.js</code> in the repository.</p>
+  </div>
+
+  <script src="config.js"></script>
+  <script>
+    (function () {
+      var frame = document.getElementById('app');
+      var slowTimer;
+      function screen(id) {
+        ['loading', 'slow', 'offline', 'setup'].forEach(function (s) {
+          document.getElementById(s).classList.toggle('show', s === id);
+        });
+      }
+      function appUrl() {
+        var u = String(window.EXEC_URL || '').trim();
+        if (!/^https:\/\/script\.google\.com\/.+\/exec$/.test(u)) return '';
+        return u + '?src=launcher';
+      }
+      function start() {
+        var url = appUrl();
+        if (!url) { screen('setup'); return; }
+        if (navigator.onLine === false) { screen('offline'); return; }
+        screen('loading');
+        frame.classList.remove('ready');
+        clearTimeout(slowTimer);
+        slowTimer = setTimeout(function () { if (!frame.classList.contains('ready')) screen('slow'); }, 20000);
+        frame.src = url;
+      }
+      frame.addEventListener('load', function () {
+        if (!frame.getAttribute('src')) return;
+        clearTimeout(slowTimer);
+        frame.classList.add('ready');
+        screen(null);
+      });
+      document.body.addEventListener('click', function (e) {
+        if (e.target.closest('[data-retry]')) { frame.removeAttribute('src'); start(); }
+      });
+      window.addEventListener('offline', function () { if (!frame.classList.contains('ready')) screen('offline'); });
+      window.addEventListener('online', function () { if (!frame.classList.contains('ready')) start(); });
+      if ('serviceWorker' in navigator) {
+        window.addEventListener('load', function () { navigator.serviceWorker.register('sw.js').catch(function () {}); });
+      }
+      start();
+    })();
+  </script>
+</body>
+</html>

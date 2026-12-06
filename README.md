@@ -39,6 +39,33 @@ Reads the `2025`, `2026` and `2027` tabs. Writes only to `2026` and `2027`. You 
 5. Run *Preacher Schedule → Set editor password* (at least 8 characters). **Until a password is set, nobody can edit in the app.**
 6. Deploy: *Deploy → New deployment → Web app*, with *Execute as: Me* and *Who has access: Anyone*. Share the web app URL.
 
+### Add to phone (home-screen launcher)
+
+`docs/` holds a small installable page served by GitHub Pages at **https://rommychristensen.github.io/preacher_schedule/**. It shows the web app full-screen, with its own icon and name, so it opens like an app from the home screen.
+
+1. **Set the app URL once.** Put the web app URL (ends in `/exec`) into `docs/config.js`:
+   ```js
+   window.EXEC_URL = 'https://script.google.com/macros/s/…/exec';
+   ```
+   Until then, the launcher shows "Launcher not set up yet".
+2. **Keep that URL stable.** When you paste new code, update with *Deploy → Manage deployments → ✏️ Edit → Version: New version → Deploy*. *New deployment* creates a different URL, and the launcher breaks until `config.js` is updated.
+3. **Install on a phone.** The app's sidebar has **Add to phone**, with the link and these steps:
+   - iPhone: open the link in **Safari**, then Share → *Add to Home Screen*. Other iPhone browsers can't add it properly.
+   - Android: open the link in **Chrome**, then ⋮ → *Install app* or *Add to Home screen*.
+
+Limits:
+- **The app now allows being shown inside other pages.** This is `XFrameOptionsMode.ALLOWALL` in `doGet`, and the launcher needs it. Any website could embed the app. Nothing private is exposed (notes still need the password), but **only type the editor password in the launcher or the real web app link**.
+- **Who has access must stay *Anyone*.** Google's sign-in page refuses to load inside the launcher.
+- It needs internet. Offline, it shows an "offline" screen and reconnects by itself when the connection comes back.
+- Editors unlock again each time they open it, the same as in a browser tab.
+- **Pages is served from the branch `claude/ecstatic-heisenberg-82u6s8`, folder `/docs`.** If you merge into `main`, switch *Settings → Pages → Source* to `main`.
+- Because `config.js` is in a public repo, the `/exec` link is public too. The schedule is view-only for everyone already, so this changes nothing unless you wanted the link kept within the team.
+
+**Check it once on a real phone:**
+1. Open the launcher link. The schedule should appear, with no "not set up" message.
+2. Add it to the home screen. The icon should be the black "P" with a blue dot, and it should open without the browser bar.
+3. Unlock and save a small change. It should save the same as in the browser.
+
 ### Password and access: how it works and its limits
 
 - The password is checked **on the server**. It's stored only as a salted SHA-256 hash in Script Properties, never in the page.

@@ -138,6 +138,7 @@ ${read('Parser.gs').replace('if (typeof module', 'if (false && typeof module')}
 
 let html = read('Index.html')
   // function replacements: the inserted code contains "$&", which a string replacement would expand
+  .replace('<?!= appEnv ?>', () => '{"launcherUrl":"https://rommychristensen.github.io/preacher_schedule/","fromLauncher":/[?&]src=launcher/.test(location.search)}')
   .replace("<?!= include('Styles'); ?>", () => read('Styles.html'))
   .replace("<?!= include('App.js'); ?>", () => mock + read('App.js.html'));
 fs.writeFileSync(outPath, html);

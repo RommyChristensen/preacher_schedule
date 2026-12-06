@@ -988,6 +988,45 @@
       : '';
   }
 
+  // ---------- add to phone ----------
+  var ENV = window.APP_ENV || {};
+  if (ENV.launcherUrl && !ENV.fromLauncher) $('phoneBtn').style.display = '';
+  function openPhoneModal() {
+    var url = ENV.launcherUrl;
+    var ios = /iPhone|iPad|iPod/.test(navigator.userAgent);
+    var iosSteps = '<div class="field"><label>iPhone / iPad</label><ol class="steps">' +
+      '<li>Open the link above in <b>Safari</b> (other browsers on iPhone can\'t add it properly).</li>' +
+      '<li>Tap <b>Share</b> <span class="muted">(square with an arrow)</span>.</li>' +
+      '<li>Tap <b>Add to Home Screen</b>, then <b>Add</b>.</li></ol></div>';
+    var androidSteps = '<div class="field"><label>Android</label><ol class="steps">' +
+      '<li>Open the link above in <b>Chrome</b>.</li>' +
+      '<li>Tap <b>⋮</b> (top right).</li>' +
+      '<li>Tap <b>Install app</b> or <b>Add to Home screen</b>.</li></ol></div>';
+    $('modal').className = 'card modal narrow';
+    $('modal').innerHTML = '<div class="modal-head"><h2>Add to your phone</h2>' +
+      '<div class="muted small">Opens full-screen from your home screen, like an app. It still needs internet.</div></div>' +
+      '<div class="modal-body">' +
+      '<div class="field"><label for="launchUrl">Link to open on the phone</label>' +
+      '<div class="row" style="gap:8px"><input class="input" id="launchUrl" readonly value="' + esc(url) + '">' +
+      '<button class="btn" data-action="copy-launcher">Copy</button></div></div>' +
+      (ios ? iosSteps + androidSteps : androidSteps + iosSteps) +
+      '<div class="small muted">Editors unlock with the password each time they open it.</div></div>' +
+      '<div class="modal-foot"><a class="btn" href="' + esc(url) + '" target="_blank" rel="noopener">Open link</a>' +
+      '<button class="btn primary" data-action="close-modal">Done</button></div>';
+    openModalBox();
+  }
+  function copyLauncher() {
+    var input = $('launchUrl');
+    var done = function () { toast('Link copied.'); };
+    var fallback = function () {
+      input.focus(); input.select();
+      try { if (document.execCommand('copy')) { done(); return; } } catch (e) {}
+      toast('Select the link and copy it.', true);
+    };
+    if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(input.value).then(done, fallback);
+    else fallback();
+  }
+
   // ---------- theme ----------
   var themeTimer;
   function setTheme(t, remember) {
@@ -1125,6 +1164,11 @@
       } else if (act === 'edit-ministry') {
         e.preventDefault();
         openMinistryModal(a.dataset.name);
+      } else if (act === 'add-to-phone') {
+        closeSidebar();
+        openPhoneModal();
+      } else if (act === 'copy-launcher') {
+        copyLauncher();
       } else if (act === 'toggle-theme') {
         setTheme(document.documentElement.getAttribute('data-theme') === 'dark' ? 'light' : 'dark', true);
       } else if (act === 'add-for') {
