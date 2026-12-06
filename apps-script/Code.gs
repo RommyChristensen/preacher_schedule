@@ -6,11 +6,23 @@
  *   _CHURCHES  Church | Region | Day | Start | End     (one row per service)
  *   _ALIASES   Variant | Canonical | Approved | Reason (only Approved = YES is applied)
  *   _SETTINGS  Key | Value | Description
+ *   _LOG       Time | Editor | Action | Tab | Cell | Old | New
+ *
+ * Security model
+ *   The web app runs as the deploying account, so anyone who opens it can read.
+ *   Every write needs a session token from login(), which checks the editor
+ *   password (stored only as a salted SHA-256 hash in Script Properties).
+ *   Menu functions (setup, set password, …) refuse to run outside the sheet UI,
+ *   because google.script.run can call any public function.
  */
 
 var TAB_CHURCHES = '_CHURCHES';
 var TAB_ALIASES = '_ALIASES';
 var TAB_SETTINGS = '_SETTINGS';
+var TAB_LOG = '_LOG';
+var SESSION_SECONDS = 6 * 60 * 60;       // CacheService maximum
+var LOGIN_MAX_FAILS = 10;                // per LOGIN_WINDOW_SECONDS, across all users
+var LOGIN_WINDOW_SECONDS = 15 * 60;
 
 // ---------- web app / menu ----------
 
@@ -28,10 +40,120 @@ function onOpen() {
     .addSeparator()
     .addItem('Set up helper tabs', 'setup')
     .addItem('Refresh name suggestions', 'refreshAliasSuggestions')
+    .addSeparator()
+    .addItem('Set editor password', 'setEditorPassword')
+    .addItem('Sign out all editors', 'revokeAllSessions')
     .addToUi();
 }
 
+/** Throws unless called from the spreadsheet UI (menu / script editor), not from the web app. */
+function requireSheetUi_() {
+  try {
+    return SpreadsheetApp.getUi();
+  } catch (e) {
+    throw new Error('This action can only be run from the spreadsheet menu.');
+  }
+}
+
+// ---------- editor password & sessions ----------
+
+function hash_(salt, password) {
+  var bytes = Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256, salt + ':' + password, Utilities.Charset.UTF_8);
+  return Utilities.base64Encode(bytes);
+}
+
+function setEditorPassword() {
+  var ui = requireSheetUi_();
+  var a = ui.prompt('Set editor password', 'New password (at least 8 characters):', ui.ButtonSet.OK_CANCEL);
+  if (a.getSelectedButton() !== ui.Button.OK) return;
+  var pw = a.getResponseText();
+  if (pw.length < 8) { ui.alert('Password must be at least 8 characters. Nothing changed.'); return; }
+  var b = ui.prompt('Set editor password', 'Type it again:', ui.ButtonSet.OK_CANCEL);
+  if (b.getSelectedButton() !== ui.Button.OK) return;
+  if (b.getResponseText() !== pw) { ui.alert('Passwords did not match. Nothing changed.'); return; }
+  var salt = Utilities.getUuid();
+  var props = PropertiesService.getScriptProperties();
+  props.setProperties({ EDITOR_PW_SALT: salt, EDITOR_PW_HASH: hash_(salt, pw) });
+  bumpSessionEpoch_();
+  ui.alert('Editor password saved. Everyone who was signed in has been signed out.');
+}
+
+function revokeAllSessions() {
+  var ui = requireSheetUi_();
+  bumpSessionEpoch_();
+  ui.alert('All editors have been signed out.');
+}
+
+function bumpSessionEpoch_() {
+  PropertiesService.getScriptProperties().setProperty('SESSION_EPOCH', Utilities.getUuid());
+}
+
+function sessionEpoch_() {
+  return PropertiesService.getScriptProperties().getProperty('SESSION_EPOCH') || '0';
+}
+
+function hasPassword_() {
+  return !!PropertiesService.getScriptProperties().getProperty('EDITOR_PW_HASH');
+}
+
+/** Called by the page on load. Never reveals anything about the password. */
+function getAuthStatus(token) {
+  var s = token ? readSession_(token) : null;
+  return { hasPassword: hasPassword_(), valid: !!s, name: s ? s.name : '' };
+}
+
+function login(password, name) {
+  name = String(name || '').trim().slice(0, 60);
+  if (!name) throw new Error('Please enter your name (it is written to the edit log).');
+  if (!hasPassword_()) throw new Error('No editor password is set yet. The owner must use Preacher Schedule → Set editor password in the sheet.');
+  var cache = CacheService.getScriptCache();
+  var fails = Number(cache.get('login_fails') || 0);
+  if (fails >= LOGIN_MAX_FAILS) throw new Error('Too many wrong passwords. Try again in 15 minutes.');
+  var props = PropertiesService.getScriptProperties();
+  var ok = hash_(props.getProperty('EDITOR_PW_SALT'), String(password || '')) === props.getProperty('EDITOR_PW_HASH');
+  if (!ok) {
+    cache.put('login_fails', String(fails + 1), LOGIN_WINDOW_SECONDS);
+    Utilities.sleep(800);
+    throw new Error('Wrong password.');
+  }
+  var token = Utilities.getUuid() + Utilities.getUuid().replace(/-/g, '');
+  cache.put('sess_' + token, JSON.stringify({ name: name, epoch: sessionEpoch_() }), SESSION_SECONDS);
+  return { token: token, name: name, expiresInSeconds: SESSION_SECONDS };
+}
+
+function logout(token) {
+  if (token) CacheService.getScriptCache().remove('sess_' + token);
+  return true;
+}
+
+function readSession_(token) {
+  if (!/^[A-Za-z0-9-]{40,100}$/.test(String(token || ''))) return null;
+  var raw = CacheService.getScriptCache().get('sess_' + token);
+  if (!raw) return null;
+  var s = JSON.parse(raw);
+  return s.epoch === sessionEpoch_() ? s : null;
+}
+
+/** Every write goes through this. Errors starting with AUTH: make the page ask for the password. */
+function requireEditor_(token) {
+  var s = readSession_(token);
+  if (!s) throw new Error('AUTH: Your editing session has expired. Please unlock again.');
+  return s;
+}
+
+function logEdit_(ss, editor, action, tab, cell, oldVal, newVal) {
+  var sh = ss.getSheetByName(TAB_LOG);
+  if (!sh) {
+    sh = ss.insertSheet(TAB_LOG, ss.getNumSheets());
+    sh.getRange(1, 1, 1, 7).setValues([['Time', 'Editor', 'Action', 'Tab', 'Cell', 'Old', 'New']])
+      .setFontWeight('bold').setBackground('#E5E7EB');
+    sh.setFrozenRows(1);
+  }
+  sh.appendRow([new Date(), editor, action, tab, cell, String(oldVal || ''), String(newVal || '')]);
+}
+
 function openAppDialog() {
+  requireSheetUi_();
   var html = HtmlService.createTemplateFromFile('Index').evaluate().setWidth(1280).setHeight(820);
   SpreadsheetApp.getUi().showModalDialog(html, 'Preacher Schedule');
 }
@@ -117,7 +239,7 @@ function getAppData() {
   delete model.nameCounts;
   model.sheetUrl = ss.getUrl();
   model.setupDone = !!ss.getSheetByName(TAB_CHURCHES);
-  model.user = Session.getActiveUser().getEmail() || '';
+  model.hasPassword = hasPassword_();
   return model;
 }
 
@@ -140,6 +262,7 @@ function previewAssignment(req) {
  *  - force: write even when there are conflicts.
  */
 function saveAssignment(req) {
+  var session = requireEditor_(req && req.token);
   var ss = getSS_();
   validateTarget_(ss, req);
   var lock = LockService.getDocumentLock() || LockService.getScriptLock();
@@ -154,7 +277,10 @@ function saveAssignment(req) {
     if (conflicts.length && !req.force) {
       return { ok: false, conflicts: conflicts, current: current };
     }
-    sh.getRange(req.row, req.col).setValue(String(req.name || '').trim());
+    var newVal = String(req.name || '').trim();
+    sh.getRange(req.row, req.col).setValue(newVal);
+    logEdit_(ss, session.name, newVal ? (current ? 'replace' : 'add') : 'clear', sh.getName(),
+      sh.getRange(req.row, req.col).getA1Notation(), current, newVal + (conflicts.length ? '  [saved with conflict]' : ''));
     SpreadsheetApp.flush();
     return { ok: true, conflicts: conflicts };
   } finally {
@@ -208,6 +334,7 @@ function validateTarget_(ss, req) {
  * req: { name, originalName, region, services: [{day,start,end}], addColumnYears: [2026, ...] }
  */
 function saveChurch(req) {
+  var session = requireEditor_(req && req.token);
   var ss = getSS_();
   ensureHelperTabs_(ss);
   var name = Parser.churchKey(req.name);
@@ -251,6 +378,9 @@ function saveChurch(req) {
       if (settings.WRITE_YEARS.indexOf(y) < 0) return;
       if (addChurchColumn_(ss, y, name)) added.push(y);
     });
+    logEdit_(ss, session.name, 'church', TAB_CHURCHES, name, '',
+      (req.region || '') + ' | ' + rows.map(function (r) { return r[2] + ' ' + r[3] + (r[4] ? '-' + r[4] : ''); }).join(', ') +
+      (added.length ? ' | column added to ' + added.join(', ') : ''));
     return { ok: true, addedColumns: added };
   } finally {
     lock.releaseLock();
@@ -275,6 +405,7 @@ function addChurchColumn_(ss, year, name) {
 
 /** Create helper tabs if missing and seed them from the year tabs. Safe to run again. */
 function setup() {
+  requireSheetUi_();
   var ss = getSS_();
   var created = ensureHelperTabs_(ss);
   var settings = loadSettings_(ss);
@@ -307,12 +438,14 @@ function setup() {
   var msg = created.length
     ? 'Created: ' + created.join(', ') + '. Next: fill in service days/times in _CHURCHES and approve names in _ALIASES.'
     : 'Helper tabs already exist. Nothing overwritten.';
-  try { SpreadsheetApp.getUi().alert(msg); } catch (e) { Logger.log(msg); }
+  if (!hasPassword_()) msg += '\n\nEditing in the app is disabled until you set a password: Preacher Schedule → Set editor password.';
+  SpreadsheetApp.getUi().alert(msg);
   return msg;
 }
 
 /** Add new name-merge suggestions to _ALIASES (existing rows are kept). */
 function refreshAliasSuggestions() {
+  requireSheetUi_();
   var ss = getSS_();
   ensureHelperTabs_(ss);
   var model = Parser.buildModel(collectInput_(ss));

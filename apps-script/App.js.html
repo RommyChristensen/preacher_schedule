@@ -5,6 +5,10 @@
   var MONTHS = ['Januari', 'Februari', 'Maret', 'April', 'Mei', 'Juni', 'Juli', 'Agustus', 'September', 'Oktober', 'November', 'Desember'];
   var MON = ['Jan', 'Feb', 'Mar', 'Apr', 'Mei', 'Jun', 'Jul', 'Agu', 'Sep', 'Okt', 'Nov', 'Des'];
   var DAYS = { FRI: 'Jumat', SAT: 'Sabtu', SUN: 'Minggu' };
+  var TITLES = { preachers: 'Preachers', overview: 'Overview', add: 'Add schedule', churches: 'Churches', conflicts: 'Conflicts' };
+  var ICON_LOCK = '<svg class="i" viewBox="0 0 24 24"><rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg>';
+  var ICON_UNLOCK = '<svg class="i" viewBox="0 0 24 24"><rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 7.5-2"/></svg>';
+  var TOKEN_KEY = 'ps_editor_token';
 
   var state = {
     model: null,
@@ -12,8 +16,10 @@
     view: 'preachers',
     preacher: null,
     conflictFilter: 'all',
-    preview: null,      // last preview result for the add form
-    previewSeq: 0
+    preview: null,
+    previewSeq: 0,
+    auth: { token: null, name: '', hasPassword: false },
+    afterLogin: null
   };
 
   // ---------- utils ----------
@@ -51,24 +57,25 @@
     clearTimeout(toastTimer);
     toastTimer = setTimeout(function () { t.className = 'toast'; }, isError ? 5000 : 2600);
   }
-  function errMsg(e) { return (e && e.message) || String(e); }
+  function errMsg(e) { return String((e && e.message) || e).replace(/^(Exception|Error):\s*/, ''); }
+  function isAuthError(e) { return /AUTH:/.test(errMsg(e)); }
   function debounce(fn, ms) {
     var t;
     return function () { var a = arguments; clearTimeout(t); t = setTimeout(function () { fn.apply(null, a); }, ms); };
   }
+  // Session storage can be blocked inside the Apps Script iframe; fall back to memory only.
+  function storeToken(t) { try { t ? sessionStorage.setItem(TOKEN_KEY, t) : sessionStorage.removeItem(TOKEN_KEY); } catch (e) {} }
+  function loadToken() { try { return sessionStorage.getItem(TOKEN_KEY); } catch (e) { return null; } }
 
+  function canEdit() { return !!state.auth.token; }
   function yearData(y) {
     return (state.model.years || []).filter(function (x) { return x.year === y; })[0] || null;
   }
-  function writableYears() {
-    return state.model.years.filter(function (y) { return y.writable; });
-  }
+  function writableYears() { return state.model.years.filter(function (y) { return y.writable; }); }
   function churchInfo(name) {
     return (state.model.churches || []).filter(function (c) { return c.name === String(name).toUpperCase().trim(); })[0] || null;
   }
-  function flagOf(year, row, col) {
-    return state.model.cellFlags[year + '|' + row + '|' + col] || '';
-  }
+  function flagOf(year, row, col) { return state.model.cellFlags[year + '|' + row + '|' + col] || ''; }
   function serviceChips(churchName) {
     var c = churchInfo(churchName);
     if (!c || !c.services.length) return '<span class="chip">no service times</span>';
@@ -82,19 +89,124 @@
     return state.model.sheetUrl.replace(/\/edit.*$/, '') + '/edit#gid=' + y.gid + '&range=' + colLetter(col) + row;
   }
 
+  // ---------- auth ----------
+  function renderAuth() {
+    var a = state.auth;
+    var box = $('authBox');
+    if (a.token) {
+      box.innerHTML = '<span class="status-dot on"></span><div class="who"><b>' + esc(a.name) + '</b><span>Editing unlocked</span></div>' +
+        '<button class="btn sm" data-action="logout" title="Lock editing">' + ICON_LOCK + 'Lock</button>';
+      $('mobileAuth').innerHTML = '<button class="btn sm" data-action="logout" aria-label="Lock editing">' + ICON_LOCK + '</button>';
+    } else {
+      box.innerHTML = '<span class="status-dot"></span><div class="who"><b>View only</b><span>Read access</span></div>' +
+        '<button class="btn sm primary" data-action="login">' + ICON_UNLOCK + 'Unlock</button>';
+      $('mobileAuth').innerHTML = '<button class="btn sm primary" data-action="login" aria-label="Unlock editing">' + ICON_UNLOCK + '</button>';
+    }
+    document.querySelectorAll('.nav-item[data-edit] .lock-ic').forEach(function (el) {
+      el.innerHTML = a.token ? '' : ICON_LOCK;
+    });
+  }
+
+  function openLogin(then) {
+    state.afterLogin = then || null;
+    $('modal').className = 'card modal narrow';
+    if (!state.auth.hasPassword) {
+      $('modal').innerHTML = '<div class="modal-head"><h2>Editing is not set up</h2></div>' +
+        '<div class="modal-body"><div class="muted">The owner needs to set an editor password in the Google Sheet: <b>Preacher Schedule → Set editor password</b>. Until then everyone can only view.</div></div>' +
+        '<div class="modal-foot"><button class="btn" data-action="close-modal">OK</button></div>';
+      $('modalBack').classList.add('open');
+      return;
+    }
+    $('modal').innerHTML = '<form id="loginForm"><div class="modal-head"><h2>Unlock editing</h2>' +
+      '<div class="muted small">Everyone can view. Adding or changing schedules needs the editor password.</div></div>' +
+      '<div class="modal-body">' +
+      '<div class="field"><label for="lName">Your name</label><input class="input" id="lName" autocomplete="name" placeholder="Shown in the edit log" value="' + esc(state.auth.name || '') + '"></div>' +
+      '<div class="field"><label for="lPw">Editor password</label><input class="input" id="lPw" type="password" autocomplete="current-password"></div>' +
+      '<div class="form-error" id="lErr"></div></div>' +
+      '<div class="modal-foot"><button type="button" class="btn" data-action="close-modal">Cancel</button>' +
+      '<button type="submit" class="btn primary" id="lBtn">Unlock</button></div></form>';
+    $('modalBack').classList.add('open');
+    setTimeout(function () { (state.auth.name ? $('lPw') : $('lName')).focus(); }, 30);
+    $('loginForm').addEventListener('submit', function (e) {
+      e.preventDefault();
+      var btn = $('lBtn');
+      btn.disabled = true;
+      $('lErr').textContent = '';
+      api('login', $('lPw').value, $('lName').value).then(function (res) {
+        state.auth.token = res.token;
+        state.auth.name = res.name;
+        storeToken(res.token);
+        closeModal();
+        renderAuth();
+        rerenderEditable();
+        toast('Editing unlocked for ' + res.name + '.');
+        var next = state.afterLogin;
+        state.afterLogin = null;
+        if (next) next();
+      }).catch(function (err) {
+        $('lErr').textContent = errMsg(err);
+        $('lPw').value = '';
+        $('lPw').focus();
+        btn.disabled = false;
+      });
+    });
+  }
+
+  function doLogout() {
+    var t = state.auth.token;
+    state.auth.token = null;
+    storeToken(null);
+    renderAuth();
+    rerenderEditable();
+    toast('Editing locked.');
+    if (t) api('logout', t).catch(function () {});
+  }
+
+  function handleAuthExpiry(e, retry) {
+    if (!isAuthError(e)) return false;
+    state.auth.token = null;
+    storeToken(null);
+    renderAuth();
+    rerenderEditable();
+    toast('Your editing session expired. Please unlock again.', true);
+    openLogin(retry);
+    return true;
+  }
+
+  /** Run fn if unlocked, otherwise ask for the password first. */
+  function requireEdit(fn) {
+    if (canEdit()) fn(); else openLogin(fn);
+  }
+
+  function rerenderEditable() {
+    if (!state.model) return;
+    renderPreacherDetail();
+    renderOverview();
+    renderChurches();
+    renderConflicts();
+    renderAddLock();
+    if (canEdit() && state.view === 'add') refreshPreview();
+  }
+
   // ---------- data loading ----------
   function load(keepView) {
     $('loading').style.display = 'grid';
-    return api('getAppData').then(function (model) {
+    var token = state.auth.token || loadToken();
+    return Promise.all([api('getAppData'), api('getAuthStatus', token || '')]).then(function (r) {
+      var model = r[0], auth = r[1];
       state.model = model;
+      state.auth.hasPassword = auth.hasPassword;
+      if (auth.valid) { state.auth.token = token; state.auth.name = auth.name; }
+      else { state.auth.token = null; storeToken(null); }
       if (!state.year || !yearData(state.year)) {
         var cy = new Date().getFullYear();
         state.year = yearData(cy) ? cy : (model.years.length ? model.years[model.years.length - 1].year : null);
       }
+      renderAuth();
       renderAll();
       if (!keepView) show(state.view);
     }).catch(function (e) {
-      $('notices').innerHTML = '<div class="notice"><b>Could not load the schedule.</b> ' + esc(errMsg(e)) + '</div>';
+      $('notices').innerHTML = '<div class="notice warn"><b>Could not load the schedule.</b> ' + esc(errMsg(e)) + '</div>';
     }).then(function () {
       $('loading').style.display = 'none';
     });
@@ -114,28 +226,32 @@
   function renderNotices() {
     var m = state.model, html = '';
     if (!m.years.length) {
-      html += '<div class="notice"><b>No year tabs found.</b> Expected tabs named like "2026". Check READ_YEARS in _SETTINGS.</div>';
+      html += '<div class="notice warn"><b>No year tabs found.</b> Expected tabs named like "2026". Check READ_YEARS in _SETTINGS.</div>';
     }
     if (!m.setupDone) {
-      html += '<div class="notice"><b>Setup not done yet.</b> In the sheet, run <i>Preacher Schedule → Set up helper tabs</i>, then fill in service times in <b>_CHURCHES</b>. Until then every double booking is only a warning.</div>';
+      html += '<div class="notice info"><b>Setup not done yet.</b> In the sheet, run <i>Preacher Schedule → Set up helper tabs</i>, then add service times. Until then every double booking is only a warning.</div>';
     }
     $('notices').innerHTML = html;
   }
 
   function renderYearSwitch() {
     $('yearSwitch').innerHTML = state.model.years.map(function (y) {
-      return '<button data-year="' + y.year + '" class="' + (y.year === state.year ? 'active' : '') + '">' +
-        y.year + (y.writable ? '' : '<span class="lock" title="Read-only">🔒</span>') + '</button>';
+      return '<button data-year="' + y.year + '" class="' + (y.year === state.year ? 'active' : '') + '" title="' + (y.writable ? '' : 'Read-only year') + '">' +
+        y.year + (y.writable ? '' : '<span class="ro">read-only</span>') + '</button>';
     }).join('');
   }
 
   // ---------- navigation ----------
   function show(view) {
     state.view = view;
-    document.querySelectorAll('.tab').forEach(function (t) { t.classList.toggle('active', t.dataset.view === view); });
-    document.querySelectorAll('.view').forEach(function (v) { v.classList.toggle('active', v.id === 'view-' + view); });
+    document.querySelectorAll('.nav-item').forEach(function (t) { t.classList.toggle('active', t.dataset.view === view); });
+    document.querySelectorAll('.view').forEach(function (v) { v.style.display = v.id === 'view-' + view ? 'block' : 'none'; });
+    $('mobileTitle').textContent = TITLES[view] || '';
+    closeSidebar();
     window.scrollTo(0, 0);
   }
+  function openSidebar() { $('sidebar').classList.add('open'); $('scrim').classList.add('open'); }
+  function closeSidebar() { $('sidebar').classList.remove('open'); $('scrim').classList.remove('open'); }
 
   // ---------- preachers ----------
   function preacherEntries(p) {
@@ -151,19 +267,16 @@
     var q = $('preacherSearch').value.trim().toUpperCase();
     var items = state.model.preachers.map(function (p) {
       return { p: p, n: preacherEntries(p).length };
-    }).filter(function (x) {
-      return x.n > 0 && (!q || x.p.name.indexOf(q) >= 0);
-    });
+    }).filter(function (x) { return x.n > 0 && (!q || x.p.name.indexOf(q) >= 0); });
     $('preacherTotal').textContent = items.length + ' preachers';
+    $('preacherSub').textContent = ($('allYears').checked ? 'All years' : state.year) + ' · pick a name to see their weekends';
     if (!items.length) {
       $('preacherList').innerHTML = '<div class="empty small">No preachers match.</div>';
       return;
     }
     var flagged = {};
     state.model.conflicts.forEach(function (c) {
-      if ($('allYears').checked || c.year === state.year) {
-        if (flagged[c.name] !== 'red') flagged[c.name] = c.level;
-      }
+      if (($('allYears').checked || c.year === state.year) && flagged[c.name] !== 'red') flagged[c.name] = c.level;
     });
     $('preacherList').innerHTML = items.map(function (x) {
       var f = flagged[x.p.name];
@@ -179,7 +292,7 @@
     var box = $('preacherDetail');
     var p = state.model.preachers.filter(function (x) { return x.name === state.preacher; })[0];
     if (!p) {
-      box.innerHTML = '<div class="card empty">Select a preacher to see their schedule.<br><span class="small">Tip: use the search box, or tick <b>All years</b> to see history.</span></div>';
+      box.innerHTML = '<div class="card empty">Select a preacher to see their schedule.<br><span class="small">Tip: tick <b>All years</b> to see history.</span></div>';
       return;
     }
     var entries = preacherEntries(p);
@@ -187,52 +300,50 @@
     var churches = {};
     entries.forEach(function (e) { churches[e.church] = (churches[e.church] || 0) + 1; });
     var upcoming = entries.filter(function (e) { return e.iso >= today; });
+    var nextIso = upcoming.length ? upcoming[0].iso : null;
     var cfl = preacherConflicts(p.name);
     var reds = cfl.filter(function (c) { return c.level === 'red'; }).length;
     var topChurch = Object.keys(churches).sort(function (a, b) { return churches[b] - churches[a]; })[0] || '—';
+    var y = yearData(state.year);
 
     var html = '<div class="card">' +
       '<div class="detail-head"><span class="avatar">' + esc(initials(p.name)) + '</span><div><h2>' + esc(p.name) + '</h2>' +
       '<div class="muted small">' + ($('allYears').checked ? 'All years' : state.year) + ' · most often at ' + esc(topChurch) + '</div></div>' +
       '<span class="spacer"></span>' +
-      (yearData(state.year) && yearData(state.year).writable
-        ? '<button class="btn sm" data-action="add-for" data-name="' + esc(p.name) + '">+ Schedule</button>' : '') +
+      (y && y.writable ? '<button class="btn sm" data-action="add-for" data-name="' + esc(p.name) + '">' + (canEdit() ? '' : ICON_LOCK) + '+ Schedule</button>' : '') +
       '</div>' +
       '<div class="stats">' +
       '<div class="stat"><b>' + entries.length + '</b><span>Weekends</span></div>' +
       '<div class="stat"><b>' + Object.keys(churches).length + '</b><span>Churches</span></div>' +
-      '<div class="stat"><b>' + upcoming.length + '</b><span>Upcoming</span></div>' +
-      '<div class="stat"><b style="color:' + (reds ? 'var(--red)' : cfl.length ? '#9a7420' : 'inherit') + '">' + cfl.length + '</b><span>Conflicts / warnings</span></div>' +
+      '<div class="stat"><b style="color:var(--blue)">' + upcoming.length + '</b><span>Upcoming</span></div>' +
+      '<div class="stat"><b style="color:' + (reds ? 'var(--red)' : cfl.length ? 'var(--amber)' : 'inherit') + '">' + cfl.length + '</b><span>Conflicts / warnings</span></div>' +
       '</div></div>';
 
     if (!entries.length) {
       box.innerHTML = html + '<div class="card empty" style="margin-top:20px">No schedule in ' + state.year + '.</div>';
       return;
     }
-
     var groups = {};
-    entries.forEach(function (e) {
-      var key = e.iso.slice(0, 7);
-      (groups[key] = groups[key] || []).push(e);
-    });
+    entries.forEach(function (e) { (groups[e.iso.slice(0, 7)] = groups[e.iso.slice(0, 7)] || []).push(e); });
     Object.keys(groups).sort().forEach(function (key) {
-      var y = +key.slice(0, 4), m = +key.slice(5, 7) - 1;
-      html += '<div class="month-group"><h3>' + MONTHS[m] + ' ' + y + '</h3><div class="card">';
+      var yy = +key.slice(0, 4), m = +key.slice(5, 7) - 1;
+      html += '<div class="month-group"><h3>' + MONTHS[m] + ' ' + yy + '</h3><div class="card">';
       groups[key].forEach(function (e) {
         var d = new Date(e.iso + 'T00:00:00');
         var flag = flagOf(e.year, e.row, e.col);
         var reasons = cfl.filter(function (c) { return c.year === e.year && c.row === e.row && c.cols.indexOf(e.col) >= 0; });
-        html += '<div class="entry' + (e.iso < today ? ' past' : '') + '">' +
+        var cls = e.iso < today ? ' past' : (e.iso === nextIso ? ' next' : '');
+        html += '<div class="entry' + cls + '">' +
           '<div class="datebox"><b>' + d.getDate() + '–' + new Date(d.getTime() + 864e5).getDate() + '</b><span>' + MON[d.getMonth()] + '</span></div>' +
-          '<div style="min-width:0"><div class="entry-title">' + esc(e.church) + '</div>' +
+          '<div style="min-width:0"><div class="entry-title">' + esc(e.church) + (cls === ' next' ? ' <span class="badge blue">Next</span>' : '') + '</div>' +
           '<div class="entry-sub">' + serviceChips(e.church) +
-          (e.noConflict ? '<span class="chip solid">streaming / joint</span>' : '') +
+          (e.noConflict ? '<span class="chip blue">streaming / joint</span>' : '') +
           (e.raw.toUpperCase() !== p.name ? '<span class="chip" title="Exact text in the sheet">“' + esc(e.raw) + '”</span>' : '') + '</div>' +
           (e.note || e.theme ? '<div class="entry-theme" title="' + esc(e.theme) + '">' + esc(e.note || e.theme) + '</div>' : '') +
-          reasons.map(function (r) { return '<div class="entry-reason" style="color:' + (r.level === 'red' ? 'var(--red)' : '#9a7420') + '">' + esc(r.reason) + '</div>'; }).join('') +
+          reasons.map(function (r) { return '<div class="entry-reason" style="color:' + (r.level === 'red' ? 'var(--red)' : '#B45309') + '">' + esc(r.reason) + '</div>'; }).join('') +
           '</div>' +
           '<div class="row">' + (flag ? '<span class="badge ' + flag + '">' + (flag === 'red' ? 'Conflict' : 'Check') + '</span>' : '') +
-          '<a class="btn sm ghost" target="_blank" href="' + esc(sheetLink(e.year, e.row, e.col)) + '">Sheet ↗</a></div>' +
+          (canEdit() ? '<a class="btn sm ghost" target="_blank" href="' + esc(sheetLink(e.year, e.row, e.col)) + '">Sheet ↗</a>' : '') + '</div>' +
           '</div>';
       });
       html += '</div></div>';
@@ -245,8 +356,9 @@
     var y = yearData(state.year);
     var wrap = $('gridWrap');
     $('overviewTitle').textContent = 'Overview ' + (state.year || '');
-    $('overviewHint').textContent = y && y.writable ? 'Click a cell to edit' : 'Read-only year';
+    $('overviewHint').textContent = !y || !y.writable ? 'Read-only year' : canEdit() ? 'Click a cell to edit' : 'Unlock to edit cells';
     if (!y) { wrap.innerHTML = '<div class="empty">No data.</div>'; return; }
+    var editable = y.writable && canEdit();
     var filter = $('gridFilter').value.trim().toUpperCase();
     var html = '<table class="grid"><thead><tr><th class="sticky-col">Weekend</th>';
     y.churches.forEach(function (c) {
@@ -262,22 +374,17 @@
       y.churches.forEach(function (c) {
         var cell = w.cells[c.col];
         var cls = ['cell'];
-        if (y.writable) cls.push('editable');
+        if (editable) cls.push('editable');
         var flag = flagOf(y.year, w.row, c.col);
         if (flag) cls.push(flag);
         if (cell && cell.type === 'event') cls.push('event');
-        if (cell && cell.joint) cls.push('joint');
-        var style = '';
-        if (filter && cell && cell.names.some(function (n) { return n.indexOf(filter) >= 0; })) {
-          style = ' style="outline:2px solid var(--brown);outline-offset:-2px;font-weight:600"';
-        }
-        html += '<td class="' + cls.join(' ') + '" data-row="' + w.row + '" data-col="' + c.col + '" id="cell-' + w.row + '-' + c.col + '"' + style + ' title="' + esc(cell ? cell.raw : '') + '">' +
+        if (filter && cell && cell.names.some(function (n) { return n.indexOf(filter) >= 0; })) cls.push('hl');
+        html += '<td class="' + cls.join(' ') + '" data-row="' + w.row + '" data-col="' + c.col + '" id="cell-' + w.row + '-' + c.col + '" title="' + esc(cell ? cell.raw : '') + '">' +
           esc(cell ? cell.raw : '') + '</td>';
       });
       html += '</tr>';
     });
-    html += '</tbody></table>';
-    wrap.innerHTML = html;
+    wrap.innerHTML = html + '</tbody></table>';
   }
 
   function flashCell(row, col) {
@@ -290,7 +397,19 @@
   }
 
   // ---------- add schedule ----------
+  function renderAddLock() {
+    var locked = !canEdit();
+    $('addLocked').style.display = locked ? '' : 'none';
+    $('addForm').style.display = locked ? 'none' : '';
+    if (locked) {
+      $('addLocked').innerHTML = '<div class="locked-panel"><div class="ic">' + ICON_LOCK + '</div>' +
+        '<div style="flex:1"><b>Editing is locked</b><div class="muted small">Everyone can view the schedule. Unlock with the editor password to add or change it.</div></div>' +
+        '<button class="btn primary" data-action="login">' + ICON_UNLOCK + 'Unlock</button></div>';
+    }
+  }
+
   function renderAddForm(keepSelection) {
+    renderAddLock();
     var wy = writableYears();
     var fy = $('fYear'), prevYear = +fy.value;
     fy.innerHTML = wy.map(function (y) { return '<option value="' + y.year + '">' + y.year + '</option>'; }).join('');
@@ -301,10 +420,8 @@
     if (keepSelection && prevYear && yearData(prevYear) && yearData(prevYear).writable) fy.value = prevYear;
     else if (yearData(state.year) && yearData(state.year).writable) fy.value = state.year;
     fillWeekAndChurch(keepSelection);
-    $('preacherNames').innerHTML = state.model.preachers.map(function (p) {
-      return '<option value="' + esc(p.name) + '">';
-    }).join('');
-    refreshPreview();
+    $('preacherNames').innerHTML = state.model.preachers.map(function (p) { return '<option value="' + esc(p.name) + '">'; }).join('');
+    if (canEdit()) refreshPreview();
   }
 
   function fillWeekAndChurch(keepSelection) {
@@ -341,15 +458,16 @@
     var church = y ? (y.churches.filter(function (c) { return c.col === req.col; })[0] || {}).name : '';
     var w = y ? y.weeks.filter(function (x) { return x.row === req.row; })[0] : null;
     var current = result ? result.current : (localCell(req) ? localCell(req).raw : '');
-    var html = '<div class="line"><span class="muted" style="width:120px">Cell</span><span><b>' + esc(church || '') + '</b> · ' + esc(w ? w.pretty + ' ' + req.year : '') +
+    var html = '<div class="line"><span class="k">Cell</span><span><b>' + esc(church || '') + '</b> · ' + esc(w ? w.pretty + ' ' + req.year : '') +
       ' <a class="small" target="_blank" href="' + esc(sheetLink(req.year, req.row, req.col)) + '">' + colLetter(req.col) + req.row + ' ↗</a></span></div>' +
-      '<div class="line"><span class="muted" style="width:120px">Services</span><span class="svc-list">' + serviceChips(church) + '</span></div>' +
-      '<div class="line"><span class="muted" style="width:120px">Currently</span><span>' + (current ? '<b>' + esc(current) + '</b>' + (req.name && current.trim().toUpperCase() !== req.name.toUpperCase() ? ' <span class="badge amber">will be replaced</span>' : '') : '<span class="muted">empty</span>') + '</span></div>';
+      '<div class="line"><span class="k">Services</span><span class="svc-list">' + serviceChips(church) + '</span></div>' +
+      '<div class="line"><span class="k">Currently</span><span>' + (current ? '<b>' + esc(current) + '</b>' +
+        (req.name && current.trim().toUpperCase() !== req.name.toUpperCase() ? ' <span class="badge amber">will be replaced</span>' : '') : '<span class="muted">empty</span>') + '</span></div>';
     if (pending) {
       html += '<div class="line muted small">Checking conflicts…</div>';
     } else if (result && req.name) {
       if (!result.conflicts.length) {
-        html += '<div class="conflict-box" style="background:#EAF0E4;color:#4f6640">No conflicts for <b>' + esc(req.name) + '</b> on this weekend.</div>';
+        html += '<div class="conflict-box ok">No conflicts for <b>' + esc(req.name) + '</b> on this weekend.</div>';
       } else {
         result.conflicts.forEach(function (c) {
           html += '<div class="conflict-box ' + c.level + '"><b>' + (c.level === 'red' ? 'Conflict' : 'Check') + ' — ' + esc(c.name) + '</b><br>' + esc(c.reason) + '</div>';
@@ -377,25 +495,25 @@
   }, 350);
 
   function doSave(force, clear) {
+    if (!canEdit()) { openLogin(); return; }
     var req = currentReq();
     if (clear) req.name = '';
     else if (!req.name) { toast('Type a preacher name first.', true); return; }
-    var expected = state.preview && state.preview.req.row === req.row && state.preview.req.col === req.col && state.preview.req.year === req.year
-      ? state.preview.res.current
-      : (localCell(req) ? localCell(req).raw : '');
-    req.expected = expected;
+    var p = state.preview;
+    req.expected = p && p.req.row === req.row && p.req.col === req.col && p.req.year === req.year
+      ? p.res.current : (localCell(req) ? localCell(req).raw : '');
     req.force = !!force;
-    if (clear && !expected) { toast('Cell is already empty.'); return; }
-    if (clear && !confirm('Remove "' + expected + '" from this cell?')) return;
+    req.token = state.auth.token;
+    if (clear && !req.expected) { toast('Cell is already empty.'); return; }
+    if (clear && !confirm('Remove "' + req.expected + '" from this cell?')) return;
     $('saveBtn').disabled = $('forceBtn').disabled = $('clearBtn').disabled = true;
     api('saveAssignment', req).then(function (res) {
       if (res.ok) {
         toast(clear ? 'Cell cleared.' : 'Saved ' + req.name + '.');
         $('forceBtn').style.display = 'none';
-        var keep = { year: req.year, row: req.row, col: req.col };
         return load(true).then(function () {
-          $('fYear').value = keep.year; fillWeekAndChurch(false);
-          $('fWeek').value = keep.row; $('fChurch').value = keep.col;
+          $('fYear').value = req.year; fillWeekAndChurch(false);
+          $('fWeek').value = req.row; $('fChurch').value = req.col;
           if (clear) $('fName').value = '';
           refreshPreview();
         });
@@ -412,21 +530,24 @@
         toast('Conflict found. Review it, then use "Save anyway" if intended.', true);
       }
     }).catch(function (e) {
-      toast(errMsg(e), true);
+      if (!handleAuthExpiry(e, function () { doSave(force, clear); })) toast(errMsg(e), true);
     }).then(function () {
       $('saveBtn').disabled = $('forceBtn').disabled = $('clearBtn').disabled = false;
     });
   }
 
   function goAdd(year, row, col, name) {
-    $('fYear').value = year;
-    fillWeekAndChurch(false);
-    if (row) $('fWeek').value = row;
-    if (col) $('fChurch').value = col;
-    if (name !== undefined) $('fName').value = name;
-    show('add');
-    refreshPreview();
-    $('fName').focus();
+    requireEdit(function () {
+      $('fYear').value = year;
+      fillWeekAndChurch(false);
+      if (row) $('fWeek').value = row;
+      if (col) $('fChurch').value = col;
+      if (name !== undefined) $('fName').value = name;
+      renderAddLock();
+      show('add');
+      refreshPreview();
+      $('fName').focus();
+    });
   }
 
   // ---------- churches ----------
@@ -450,18 +571,19 @@
     var list = allChurches();
     var byRegion = {};
     list.forEach(function (c) { (byRegion[c.region || 'Other'] = byRegion[c.region || 'Other'] || []).push(c); });
+    $('addChurchBtn').innerHTML = (canEdit() ? '' : ICON_LOCK) + '+ Add church';
     var html = '';
     Object.keys(byRegion).sort().forEach(function (r) {
       html += '<h3 style="grid-column:1/-1;margin-top:8px">' + esc(r) + '</h3>';
       byRegion[r].forEach(function (c) {
         var missing = writableYears().filter(function (y) { return c.years.indexOf(y.year) < 0; }).map(function (y) { return y.year; });
         html += '<div class="card church"><div class="row"><span class="church-name">' + esc(c.name) + '</span><span class="spacer"></span>' +
-          '<button class="btn sm" data-action="edit-church" data-name="' + esc(c.name) + '">Edit</button></div>' +
+          (canEdit() ? '<button class="btn sm" data-action="edit-church" data-name="' + esc(c.name) + '">Edit</button>' : '') + '</div>' +
           '<div class="svc-list">' + (c.services.length ? c.services.map(function (s) {
-            return '<span class="chip solid">' + esc(DAYS[s.day] || s.day) + ' ' + esc(s.start) + '–' + esc(s.end) + '</span>';
+            return '<span class="chip blue">' + esc(DAYS[s.day] || s.day) + ' ' + esc(s.start) + '–' + esc(s.end) + '</span>';
           }).join('') : '<span class="badge amber">No service times yet</span>') + '</div>' +
           '<div class="small muted">In tabs: ' + (c.years.length ? c.years.join(', ') : 'none') +
-          (missing.length ? ' · <span style="color:#9a7420">no column in ' + missing.join(', ') + '</span>' : '') + '</div></div>';
+          (missing.length ? ' · <span style="color:#B45309">no column in ' + missing.join(', ') + '</span>' : '') + '</div></div>';
       });
     });
     $('churchGrid').innerHTML = html || '<div class="card empty">No churches found.</div>';
@@ -484,7 +606,8 @@
     var regions = {};
     allChurches().forEach(function (x) { if (x.region) regions[x.region] = 1; });
     var addable = writableYears().filter(function (y) { return c.years.indexOf(y.year) < 0; });
-    var html = '<div class="modal-head"><h2>' + (isNew ? 'Add church' : esc(c.name)) + '</h2>' +
+    $('modal').className = 'card modal';
+    $('modal').innerHTML = '<div class="modal-head"><h2>' + (isNew ? 'Add church' : esc(c.name)) + '</h2>' +
       '<div class="muted small">' + (isNew ? 'Add a local church and its weekly services.' : 'Edit region and services.') + '</div></div>' +
       '<div class="modal-body">' +
       (isNew ? '<div class="field"><label>Church name</label><input class="input" id="mName" placeholder="e.g. BINTARO"></div>' : '') +
@@ -499,7 +622,6 @@
         '<div class="small muted">Off by default. A new column is inserted after the last church column; check formulas that point at columns to the right.</div></div>' : '') +
       '</div>' +
       '<div class="modal-foot"><button class="btn" data-action="close-modal">Cancel</button><button class="btn primary" data-action="save-church" data-name="' + esc(c.name) + '">Save</button></div>';
-    $('modal').innerHTML = html;
     $('modalBack').classList.add('open');
   }
 
@@ -509,24 +631,23 @@
     var name = origName || ($('mName') ? $('mName').value.trim() : '');
     if (!name) { toast('Church name is required.', true); return; }
     var services = Array.prototype.map.call(document.querySelectorAll('#mSvcs .svc-row'), function (r) {
-      return {
-        day: r.querySelector('[data-k=day]').value,
-        start: r.querySelector('[data-k=start]').value,
-        end: r.querySelector('[data-k=end]').value
-      };
+      return { day: r.querySelector('[data-k=day]').value, start: r.querySelector('[data-k=start]').value, end: r.querySelector('[data-k=end]').value };
     }).filter(function (s) { return s.start; });
     var addYears = Array.prototype.filter.call(document.querySelectorAll('.mAddCol'), function (x) { return x.checked; })
       .map(function (x) { return +x.value; });
     if (addYears.length && !confirm('Insert a new column into tab ' + addYears.join(' and ') + '? This changes the sheet layout.')) return;
     var btn = document.querySelector('[data-action=save-church]');
     btn.disabled = true;
-    api('saveChurch', { name: name, originalName: origName || name, region: $('mRegion').value.trim(), services: services, addColumnYears: addYears })
+    api('saveChurch', { token: state.auth.token, name: name, originalName: origName || name, region: $('mRegion').value.trim(), services: services, addColumnYears: addYears })
       .then(function (res) {
         closeModal();
         toast('Saved ' + name.toUpperCase() + (res.addedColumns && res.addedColumns.length ? ' · column added to ' + res.addedColumns.join(', ') : '') + '.');
         return load(true);
       })
-      .catch(function (e) { toast(errMsg(e), true); btn.disabled = false; });
+      .catch(function (e) {
+        btn.disabled = false;
+        if (!handleAuthExpiry(e)) toast(errMsg(e), true);
+      });
   }
 
   // ---------- conflicts ----------
@@ -536,9 +657,11 @@
     var reds = yearList.filter(function (c) { return c.level === 'red'; }).length;
     var pill = $('conflictCount');
     pill.textContent = yearList.length;
-    pill.className = 'count-pill' + (reds ? ' red' : '');
-    $('conflictTitle').textContent = 'Conflicts ' + state.year + ' · ' + reds + ' conflict' + (reds === 1 ? '' : 's') + ', ' + (yearList.length - reds) + ' warning' + (yearList.length - reds === 1 ? '' : 's');
-    $('conflictRule').textContent = 'Conflict = same preacher, same day, services overlap or are less than ' + m.settings.TRAVEL_BUFFER_MIN +
+    pill.className = 'count count-pill' + (reds ? ' red' : '');
+    $('conflictTitle').textContent = 'Conflicts ' + state.year;
+    $('conflictRule').innerHTML = '<b style="color:var(--red)">' + reds + ' conflict' + (reds === 1 ? '' : 's') + '</b> · <b style="color:#B45309">' +
+      (yearList.length - reds) + ' warning' + (yearList.length - reds === 1 ? '' : 's') + '</b><br>' +
+      'Conflict = same preacher, same day, services overlap or are less than ' + m.settings.TRAVEL_BUFFER_MIN +
       ' min apart. Warning = same weekend but service times missing, or mentioned in the outside-AOG note.';
     var list = yearList.filter(function (c) { return state.conflictFilter === 'all' || c.level === state.conflictFilter; });
     var y = yearData(state.year);
@@ -551,7 +674,7 @@
         '<div class="small" style="margin-top:6px">' + esc(c.reason) + '</div></div>' +
         '<div class="row">' +
         '<button class="btn sm" data-action="show-cell" data-row="' + c.row + '" data-col="' + c.cols[0] + '">Show</button>' +
-        (y && y.writable ? '<button class="btn sm" data-action="edit-cell" data-row="' + c.row + '" data-col="' + c.cols[c.cols.length - 1] + '">Change</button>' : '') +
+        (y && y.writable && canEdit() ? '<button class="btn sm" data-action="edit-cell" data-row="' + c.row + '" data-col="' + c.cols[c.cols.length - 1] + '">Change</button>' : '') +
         '</div></div>';
     }).join('') : '<div class="empty">Nothing to show for ' + state.year + '.</div>';
 
@@ -563,10 +686,14 @@
 
   // ---------- events ----------
   function bind() {
-    $('tabs').addEventListener('click', function (e) {
-      var t = e.target.closest('.tab');
-      if (t) show(t.dataset.view);
+    $('nav').addEventListener('click', function (e) {
+      var t = e.target.closest('.nav-item');
+      if (!t) return;
+      if (t.dataset.edit && !canEdit()) { closeSidebar(); openLogin(function () { renderAddForm(true); show('add'); }); return; }
+      show(t.dataset.view);
     });
+    $('menuBtn').addEventListener('click', openSidebar);
+    $('scrim').addEventListener('click', closeSidebar);
     $('yearSwitch').addEventListener('click', function (e) {
       var b = e.target.closest('button[data-year]');
       if (!b) return;
@@ -577,7 +704,7 @@
       renderOverview();
       renderConflicts();
       var y = yearData(state.year);
-      if (y && y.writable) { $('fYear').value = state.year; fillWeekAndChurch(false); refreshPreview(); }
+      if (y && y.writable) { $('fYear').value = state.year; fillWeekAndChurch(false); if (canEdit()) refreshPreview(); }
     });
     $('refreshBtn').addEventListener('click', function () { load(true); });
 
@@ -589,7 +716,7 @@
       state.preacher = b.dataset.name;
       renderPreacherList();
       renderPreacherDetail();
-      if (window.innerWidth < 900) $('preacherDetail').scrollIntoView({ behavior: 'smooth' });
+      if (window.innerWidth < 860) $('preacherDetail').scrollIntoView({ behavior: 'smooth' });
     });
 
     $('gridFilter').addEventListener('input', debounce(renderOverview, 200));
@@ -616,15 +743,17 @@
       renderConflicts();
     });
 
-    $('addChurchBtn').addEventListener('click', function () { openChurchModal(null); });
+    $('addChurchBtn').addEventListener('click', function () { requireEdit(function () { openChurchModal(null); }); });
     $('modalBack').addEventListener('click', function (e) { if (e.target === $('modalBack')) closeModal(); });
-    document.addEventListener('keydown', function (e) { if (e.key === 'Escape') closeModal(); });
+    document.addEventListener('keydown', function (e) { if (e.key === 'Escape') { closeModal(); closeSidebar(); } });
 
     document.body.addEventListener('click', function (e) {
       var a = e.target.closest('[data-action]');
       if (!a) return;
       var act = a.dataset.action;
-      if (act === 'edit-church') openChurchModal(a.dataset.name);
+      if (act === 'login') { closeSidebar(); openLogin(); }
+      else if (act === 'logout') doLogout();
+      else if (act === 'edit-church') requireEdit(function () { openChurchModal(a.dataset.name); });
       else if (act === 'close-modal') closeModal();
       else if (act === 'add-svc') $('mSvcs').insertAdjacentHTML('beforeend', svcRowHtml());
       else if (act === 'del-svc') a.closest('.svc-row').remove();
@@ -647,6 +776,7 @@
   }
 
   bind();
+  show('preachers');
   load();
 })();
 </script>

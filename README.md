@@ -10,6 +10,8 @@ A Google Apps Script web app for the "TEMA & PEMBICARA AOG JAKARTA, JAWA BARAT &
 
 Reads the `2025`, `2026` and `2027` tabs. Writes only to `2026` and `2027`. You can change both in `_SETTINGS`.
 
+**Access:** anyone with the link can **view**. Adding or editing needs the **editor password**. Every change is recorded in the `_LOG` tab with the name the editor typed when unlocking.
+
 ## Setup (one time)
 
 1. **Convert the file.** The Drive file is an `.xlsx`, and Apps Script can't open .xlsx files. In Drive, open it and use *File → Save as Google Sheets*. From then on, the team edits **that** copy. The old .xlsx won't be updated.
@@ -29,12 +31,19 @@ Reads the `2025`, `2026` and `2027` tabs. Writes only to `2026` and `2027`. You 
    - `_CHURCHES`: one row per service: `Church | Region | Day (SAT/SUN/FRI) | Start | End`. It's pre-filled with every church column, but **the service times are blank. Fill them in**, either here or in the app's *Churches & services* tab. A church with no times only gives warnings, never conflicts.
    - `_ALIASES`: suggested name merges (for example `DESSY NATALIA → DESI NATALIA`). **Nothing is merged until you type `YES` in the Approved column.** Some suggestions are wrong (for example `YENNY → HENNY`), so review them.
    - `_SETTINGS`: event keywords, travel buffer, readable and writable years.
-5. Open the app with *Preacher Schedule → Open app* (a dialog inside the sheet). Or deploy it as a web app, as described below.
+5. Run *Preacher Schedule → Set editor password* (at least 8 characters). **Until a password is set, nobody can edit in the app.**
+6. Deploy: *Deploy → New deployment → Web app*, with *Execute as: Me* and *Who has access: Anyone*. Share the web app URL.
 
-### Sharing with the team
+### Password and access: how it works and its limits
 
-- **Simplest and safest:** share the Google Sheet with the team as editors. Everyone uses *Preacher Schedule → Open app* inside the sheet, and each person acts with their own permissions.
-- **Web app link:** *Deploy → New deployment → Web app*. The manifest defaults to "Only myself". If you change it to "Anyone with a Google account", the app still runs as **you**, so **anyone who has the link can write to the sheet**. Only share that link with people you trust.
+- The password is checked **on the server**. It's stored only as a salted SHA-256 hash in Script Properties, never in the page.
+- Unlocking gives a session that lasts up to 6 hours. *Lock* in the sidebar ends it early.
+- *Preacher Schedule → Sign out all editors* ends every session. Changing the password does the same.
+- After 10 wrong passwords in 15 minutes, login is blocked for everyone for 15 minutes. This is shared, so someone guessing on purpose can also lock out real editors for that time.
+- **It's one shared password.** Anyone who knows it can edit, and the name in `_LOG` is whatever they typed. Change the password whenever someone leaves the team.
+- **Keep the Google Sheet itself restricted** (*Share → General access → Restricted*). The app's password doesn't protect the sheet. If the sheet is shared as "anyone with the link can edit", people can bypass the app entirely.
+- The schedule (names, churches, dates) is public to anyone with the web app link.
+- Setup, password and sign-out actions only run from the spreadsheet menu. The web app can't trigger them.
 
 ## How the conflict check works
 

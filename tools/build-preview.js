@@ -35,7 +35,22 @@ ${read('Parser.gs').replace('if (typeof module', 'if (false && typeof module')}
       return c.year === +req.year && c.row === +req.row && c.cols.indexOf(+req.col) >= 0 && names.indexOf(c.name) >= 0;
     });
   }
+  // Mirrors the server's auth rules. Preview password: demo1234
+  var sessions = {};
+  function requireEditor(t) {
+    if (!t || !sessions[t]) throw new Error('AUTH: Your editing session has expired. Please unlock again.');
+    return sessions[t];
+  }
   var api = {
+    getAuthStatus: function (t) { return { hasPassword: true, valid: !!sessions[t], name: sessions[t] ? sessions[t].name : '' }; },
+    login: function (pw, name) {
+      if (!String(name || '').trim()) throw new Error('Please enter your name (it is written to the edit log).');
+      if (pw !== 'demo1234') throw new Error('Wrong password.');
+      var t = 'tok' + Math.random().toString(36).slice(2) + Math.random().toString(36).slice(2) + Date.now();
+      sessions[t] = { name: String(name).trim() };
+      return { token: t, name: String(name).trim() };
+    },
+    logout: function (t) { delete sessions[t]; return true; },
     getAppData: function () {
       var m = Parser.buildModel(input());
       m.sheetUrl = 'https://docs.google.com/spreadsheets/d/PREVIEW/edit';
@@ -44,6 +59,7 @@ ${read('Parser.gs').replace('if (typeof module', 'if (false && typeof module')}
     },
     previewAssignment: function (req) { return { current: cell(req), conflicts: conflictsFor(req) }; },
     saveAssignment: function (req) {
+      requireEditor(req.token);
       var cur = cell(req);
       if (String(req.expected || '').trim() !== cur.trim()) return { ok: false, changed: true, current: cur };
       var c = conflictsFor(req);
@@ -52,6 +68,7 @@ ${read('Parser.gs').replace('if (typeof module', 'if (false && typeof module')}
       return { ok: true, conflicts: c };
     },
     saveChurch: function (req) {
+      requireEditor(req.token);
       var name = req.name.toUpperCase().trim();
       churchRows = churchRows.filter(function (r, i) { return i === 0 || String(r[0]).toUpperCase().trim() !== name; });
       if (!churchRows.length) churchRows.push(['Church', 'Region', 'Day', 'Start', 'End']);
