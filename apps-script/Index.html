@@ -9,6 +9,7 @@
 </head>
 <body>
   <div class="loading" id="loading"><div class="spinner"></div></div>
+  <div class="busy-bar"></div>
 
   <div class="app">
     <aside class="sidebar" id="sidebar">
@@ -172,7 +173,7 @@
               <button data-f="all">All</button>
             </div>
           </div>
-          <div id="confirmList"></div>
+          <div id="confirmList" class="stag"></div>
         </section>
 
         <section class="view" id="view-churches">
@@ -184,7 +185,7 @@
             <span class="spacer"></span>
             <button class="btn primary" id="addChurchBtn">+ Add church</button>
           </div>
-          <div class="church-grid" id="churchGrid"></div>
+          <div class="church-grid stag" id="churchGrid"></div>
         </section>
 
         <section class="view" id="view-conflicts">
@@ -200,7 +201,7 @@
               <button data-f="amber">Warnings</button>
             </div>
           </div>
-          <div class="card" id="conflictList"></div>
+          <div class="card stag" id="conflictList"></div>
           <div id="dataProblems" style="margin-top:18px"></div>
         </section>
       </main>
